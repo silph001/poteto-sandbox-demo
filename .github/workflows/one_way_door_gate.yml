@@ -1,0 +1,73 @@
+name: One-Way-Door Gate
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  one-way-door-gate:
+    if: github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run Trusted Base One-Way-Door Guard (Pure Stdlib Python3)
+        id: owd
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          git -c core.hooksPath=/dev/null -c core.fsmonitor=false fetch origin "$BASE_REF"
+          mkdir -p artifacts
+          set +e
+          git -c core.hooksPath=/dev/null -c core.fsmonitor=false show "origin/${BASE_REF}:scripts/one_way_door_guard.py" \
+            | python3 - --base "origin/${BASE_REF}" \
+              --config-ref "origin/${BASE_REF}:.one_way_door.json" \
+              --out artifacts/owd.json
+          code=$?
+          set -e
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          if [ "$code" -ne 0 ] && [ "$code" -ne 2 ]; then exit "$code"; fi
+      - name: Assert Guard Exit Code Is Valid (Fail-Closed)
+        if: steps.owd.outputs.code != '0' && steps.owd.outputs.code != '2'
+        env:
+          OWD_CODE: ${{ steps.owd.outputs.code }}
+        run: |
+          echo "Unexpected one_way_door_guard exit code: $OWD_CODE"
+          exit 1
+      - name: Enforce Human Approval for One-Way-Door on Ready PR
+        if: steps.owd.outputs.code == '2' && !github.event.pull_request.draft
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        with:
+          script: |
+            const allowedHumans = ['silph001'];
+            const prNumber = Number(process.env.PR_NUMBER);
+            const headSha = process.env.HEAD_SHA;
+            const reviews = await github.paginate(github.rest.pulls.listReviews, {
+              ...context.repo,
+              pull_number: prNumber,
+            });
+            reviews.sort((a, b) => new Date(a.submitted_at || 0) - new Date(b.submitted_at || 0) || (a.id - b.id));
+            const latestByUser = new Map();
+            for (const r of reviews) {
+              if (r.user && allowedHumans.includes(r.user.login) && ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) {
+                latestByUser.set(r.user.login, { state: r.state, commit_id: r.commit_id });
+              }
+            }
+            const approvedCurrentHead = [...latestByUser.values()].some(
+              v => v.state === 'APPROVED' && v.commit_id === headSha
+            );
+            if (!approvedCurrentHead) {
+              core.setFailed('PR touched one-way-door files, weakened invariants, or exceeded diff limit. Requires active APPROVED review from @silph001 on current HEAD.');
+            }

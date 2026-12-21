@@ -1,0 +1,16 @@
+{
+  "version": "2.44",
+  "max_diff_lines": 400,
+  "max_diff_files": 12,
+  "high_risk_paths": [
+    "migrations/**",
+    "**/auth/**",
+    "**/billing/**",
+    "**/payment/**",
+    "infra/**",
+    "*.sql"
+  ],
+  "perf_hotpaths": [
+    "src/core/**"
+  ]
+}

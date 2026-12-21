@@ -1,0 +1,18 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|read_file",
+        "command": "uv run python scripts/hook_gate.py --protocol antigravity --stage pre",
+        "timeout": 10
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "command": "uv run python scripts/hook_gate.py --protocol antigravity --stage post",
+        "timeout": 25
+      }
+    ]
+  }
+}

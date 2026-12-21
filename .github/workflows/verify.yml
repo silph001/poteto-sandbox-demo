@@ -1,0 +1,207 @@
+name: Gate & Playwright Verify
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  schedule:
+    - cron: '17 19 * * 0'
+
+jobs:
+  verify-exec-shard:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/1"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Run Full Static & Unit Gate
+        run: uv run python scripts/gate.py --all
+      - name: Install Playwright & Run Real Verification + Hard CDP Memory Gate
+        run: |
+          uv run playwright install --with-deps chromium
+          uv run python scripts/verify_cli.py smoke --shard "${{ matrix.shard }}" --out artifacts/verify
+          uv run python scripts/verify_cli.py profile --mode abs-memory --out artifacts/verify
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verify-evidence-${{ strategy.job-index }}
+          path: artifacts/
+          retention-days: 7
+
+  verify-exec:
+    if: always() && github.event_name == 'pull_request'
+    needs: verify-exec-shard
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Assert All Shards Succeeded
+        env:
+          SHARD_RESULT: ${{ needs.verify-exec-shard.result }}
+        run: |
+          if [ "$SHARD_RESULT" != "success" ]; then
+            echo "verify-exec-shard failed with result: $SHARD_RESULT"
+            exit 1
+          fi
+
+  publish-evidence:
+    needs: [verify-exec-shard, verify-exec]
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: verify-evidence-*
+          path: artifacts/shards/
+      - name: Validate & Stage Untrusted PNGs + Sanitize Summaries
+        id: stage
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+            const NAME_RE = /^[a-zA-Z0-9._-]+\.png$/;
+            const stageDir = '/tmp/ev-stage';
+            fs.mkdirSync(stageDir, { recursive: true });
+            const stagedPngs = [];
+            const summaries = [];
+            const charts = [];
+            const root = 'artifacts/shards';
+            if (fs.existsSync(root)) {
+              for (const shard of fs.readdirSync(root).sort()) {
+                const vdir = path.join(root, shard, 'verify');
+                if (!fs.existsSync(vdir) || fs.lstatSync(vdir).isSymbolicLink()) continue;
+                for (const fname of fs.readdirSync(vdir).sort()) {
+                  const full = path.join(vdir, fname);
+                  const st = fs.lstatSync(full);
+                  if (!st.isFile() || st.isSymbolicLink()) continue;
+                  if (NAME_RE.test(fname) && st.size <= 2 * 1024 * 1024 && stagedPngs.length < 5) {
+                    const fd = fs.openSync(full, 'r');
+                    const hdr = Buffer.alloc(8);
+                    fs.readSync(fd, hdr, 0, 8, 0);
+                    fs.closeSync(fd);
+                    if (hdr.equals(PNG_MAGIC)) {
+                      const outName = `${shard}_${fname}`;
+                      fs.copyFileSync(full, path.join(stageDir, outName));
+                      stagedPngs.push(outName);
+                    }
+                  } else if (fname.endsWith('summary.md') && st.size <= 64 * 1024) {
+                    summaries.push(`[${shard}/${fname}]\n` + fs.readFileSync(full, 'utf8'));
+                  } else if (fname === 'statechart.mmd' && st.size <= 64 * 1024) {
+                    charts.push(fs.readFileSync(full, 'utf8'));
+                  }
+                }
+              }
+            }
+            const sanitizeText = (s, maxLen) => s.slice(0, maxLen)
+              .replace(/</g, '&lt;').replace(/>/g, '&gt;')
+              .replace(/@([a-zA-Z0-9-]+)/g, '@\u200b$1')
+              .replace(/```/g, '` ` `');
+            const sanitizeMermaid = (s, maxLen) => s.slice(0, maxLen)
+              .replace(/```/g, '` ` `')
+              .replace(/%%\{[\s\S]*?\}%%/g, '')
+              .replace(/^\s*click\s+.*javascript:.*$/gim, '');
+            fs.writeFileSync(path.join(stageDir, 'safe_summary.txt'), sanitizeText(summaries.join('\n\n') || '未生成摘要。', 8000));
+            fs.writeFileSync(path.join(stageDir, 'safe_chart.txt'), sanitizeMermaid(charts[0] || '', 8000));
+            core.setOutput('png_count', String(stagedPngs.length));
+            fs.writeFileSync(path.join(stageDir, 'png_list.json'), JSON.stringify(stagedPngs));
+      - name: Publish Validated PNGs to Orphan Branch
+        id: publish_img
+        if: steps.stage.outputs.png_count != '0'
+        run: |
+          rm -rf /tmp/ev-repo && mkdir -p /tmp/ev-repo && cd /tmp/ev-repo
+          git init
+          git config user.name "ops-chief-bot[bot]"
+          git config user.email "ops-chief-bot[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          if git ls-remote --exit-code --heads origin evidence-assets >/dev/null 2>&1; then
+            git fetch --depth=1 origin evidence-assets
+            git checkout -B evidence-assets origin/evidence-assets
+          else
+            git checkout --orphan evidence-assets
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+          TARGET_DIR="pr-${{ github.event.pull_request.number }}/$(date -u +%Y%m%d)-run-${{ github.run_id }}"
+          mkdir -p "$TARGET_DIR"
+          cp /tmp/ev-stage/*.png "$TARGET_DIR/"
+          date -u +%s > "$TARGET_DIR/.created_at"
+          git add "$TARGET_DIR"
+          git commit -m "evidence: PR #${{ github.event.pull_request.number }} run ${{ github.run_id }}"
+          pushed=0
+          for i in 1 2 3; do
+            if git push origin evidence-assets; then pushed=1; break; fi
+            git pull --rebase origin evidence-assets || true
+          done
+          echo "pushed=$pushed" >> "$GITHUB_OUTPUT"
+          echo "dir=$TARGET_DIR" >> "$GITHUB_OUTPUT"
+      - name: Post Sanitized Evidence Summary to PR
+        uses: actions/github-script@v7
+        env:
+          IMG_PUSHED: ${{ steps.publish_img.outputs.pushed }}
+          IMG_DIR: ${{ steps.publish_img.outputs.dir }}
+        with:
+          script: |
+            const fs = require('fs');
+            const summary = fs.readFileSync('/tmp/ev-stage/safe_summary.txt', 'utf8');
+            const chart = fs.readFileSync('/tmp/ev-stage/safe_chart.txt', 'utf8');
+            const pngs = JSON.parse(fs.readFileSync('/tmp/ev-stage/png_list.json', 'utf8'));
+            const mermaid = chart ? `\n#### 状态流转图\n\`\`\`mermaid\n${chart}\n\`\`\`\n` : '';
+            let imgMd = '\n> 未生成合规 PNG 或推送未成功，请点击下方 Artifacts 查看截图与录屏。';
+            if (process.env.IMG_PUSHED === '1' && pngs.length > 0) {
+              const dir = process.env.IMG_DIR;
+              imgMd = pngs.map(f =>
+                `![${f}](https://github.com/${context.repo.owner}/${context.repo.repo}/blob/evidence-assets/${dir}/${f}?raw=true)`
+              ).join('\n');
+            }
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = `### 实机验证与性能证据（已消毒）\n\`\`\`text\n${summary}\n\`\`\`\n${imgMd}\n${mermaid}\n📦 完整录屏、CDP 火焰图与日志 Artifacts：[查看 Run #${context.runId}](${runUrl})`.slice(0, 60000);
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: context.issue.number,
+              body
+            });
+
+  cleanup-evidence:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Prune Evidence Older Than 30 Days
+        run: |
+          if ! git ls-remote --exit-code --heads "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" evidence-assets >/dev/null 2>&1; then exit 0; fi
+          git clone --depth=1 --branch evidence-assets "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" /tmp/ev-clean
+          cd /tmp/ev-clean
+          git config user.name "ops-chief-bot[bot]"
+          git config user.email "ops-chief-bot[bot]@users.noreply.github.com"
+          CUTOFF=$(( $(date -u +%s) - 30*86400 ))
+          for d in pr-*/*run-*; do
+            [ -d "$d" ] || continue
+            ts=0
+            if [ -f "$d/.created_at" ]; then
+              ts=$(cat "$d/.created_at" 2>/dev/null || echo 0)
+            else
+              dname=$(basename "$d")
+              if [[ "$dname" =~ ^([0-9]{8})-run- ]]; then
+                ts=$(date -u -d "${BASH_REMATCH[1]}" +%s 2>/dev/null || echo 0)
+              fi
+            fi
+            if [[ "$ts" =~ ^[0-9]+$ ]] && [ "$ts" -gt 0 ] && [ "$ts" -lt "$CUTOFF" ]; then rm -rf "$d"; fi
+          done
+          find . -maxdepth 1 -type d -name 'pr-*' -empty -delete
+          if [ -n "$(git status --porcelain)" ]; then
+            git add -A && git commit -m "chore(evidence): prune assets older than 30d" && git push origin evidence-assets
+          fi

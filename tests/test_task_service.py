@@ -53,3 +53,12 @@ def test_pagination(tmp_path: Path) -> None:
     items2 = p2["items"]
     assert isinstance(items1, list) and len(items1) == 5
     assert isinstance(items2, list) and len(items2) == 2
+
+
+def test_delete_task_success_and_missing(tmp_path: Path) -> None:
+    svc = TaskService(tmp_path / "tasks.db")
+    task = svc.create_task("待删除任务")
+
+    assert svc.delete_task(task.id) is True
+    assert svc.list_tasks()["total"] == 0
+    assert svc.delete_task(task.id) is False

@@ -30,6 +30,8 @@ INDEX_HTML = """<!DOCTYPE html>
     select, button { padding: 8px 12px; border-radius: 6px; border: 1px solid #d1d5db;
                      background: #fff; cursor: pointer; }
     button.primary { background: #2563eb; color: #fff; border-color: #2563eb; }
+    .actions { display: flex; gap: 8px; }
+    .danger { color: #b91c1c; border-color: #fca5a5; }
     .error { color: #b91c1c; font-size: 13px; min-height: 18px; margin-bottom: 8px; }
     ul { list-style: none; padding: 0; margin: 0; }
     li { display: flex; justify-content: space-between; align-items: center;
@@ -79,15 +81,25 @@ INDEX_HTML = """<!DOCTYPE html>
         const span = document.createElement("span");
         span.textContent = item.title;
         if (item.status === "done") span.className = "done";
-        const btn = document.createElement("button");
-        btn.setAttribute("data-testid", "toggle-btn");
+        const actions = document.createElement("div");
+        actions.className = "actions";
+        actions.innerHTML =
+          '<button data-testid="toggle-btn"></button>' +
+          '<button data-testid="delete-btn" class="danger">删除</button>';
+        const btn = actions.querySelector('[data-testid="toggle-btn"]');
         btn.textContent = item.status === "done" ? "标为待办" : "标为完成";
         btn.onclick = async () => {
           await fetch(`/api/tasks/${item.id}/toggle`, { method: "POST" });
           await loadTasks();
         };
+        const delBtn = actions.querySelector('[data-testid="delete-btn"]');
+        delBtn.onclick = async () => {
+          await fetch(`/api/tasks/${item.id}/delete`, { method: "POST" });
+          if (data.items.length === 1 && currentPage > 1) currentPage -= 1;
+          await loadTasks();
+        };
         li.appendChild(span);
-        li.appendChild(btn);
+        li.appendChild(actions);
         ul.appendChild(li);
       }
       const ind = document.getElementById("page-indicator");
@@ -209,6 +221,17 @@ def create_server(host: str, port: int, db_path: str | Path) -> ThreadingHTTPSer
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
                     return
                 self._send_json(HTTPStatus.OK, task.to_dict())
+                return
+
+            delete_match = re.fullmatch(r"/api/tasks/(\d+)/delete", parsed.path)
+            if delete_match:
+                task_id = int(delete_match.group(1))
+                if not service.delete_task(task_id):
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND, {"error": f"任务不存在: {task_id}"}
+                    )
+                    return
+                self._send_json(HTTPStatus.OK, {"deleted": True, "id": task_id})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not Found"})

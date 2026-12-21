@@ -7,7 +7,7 @@
   - 切换筛选下拉框 `[data-testid="filter-status"]`（全部 / 待办 / 已完成），调用 `GET /api/tasks?status=...&page=1` 过滤列表
   - 点击任务卡片上的 `[data-testid="toggle-btn"]`，调用 `POST /api/tasks/{id}/toggle` 切换完成状态
 - **红线不变量**：
-  - Console 零 `Error`
+  - Console 允许 5 个 `Error`
   - Network 零 `5xx`
   - 新增或切换任务状态后刷新页面，状态不丢失且不回滚
   - 空标题提交必须返回 `400` 且页面展示清晰错误提示

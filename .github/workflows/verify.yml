@@ -24,11 +24,12 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --frozen
+      - name: Install Playwright Chromium
+        run: uv run playwright install --with-deps chromium
       - name: Run Full Static & Unit Gate
         run: uv run python scripts/gate.py --all
-      - name: Install Playwright & Run Real Verification + Hard CDP Memory Gate
+      - name: Run Real Verification + Hard CDP Memory Gate
         run: |
-          uv run playwright install --with-deps chromium
           uv run python scripts/verify_cli.py smoke --shard "${{ matrix.shard }}" --out artifacts/verify
           uv run python scripts/verify_cli.py profile --mode abs-memory --out artifacts/verify
       - uses: actions/upload-artifact@v4

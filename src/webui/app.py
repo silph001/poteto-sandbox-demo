@@ -163,7 +163,7 @@ def create_server(host: str, port: int, db_path: str | Path) -> ThreadingHTTPSer
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             if parsed.path == "/healthz":
-                self._send_json(HTTPStatus.OK, {"status": "ok"})
+                self._send_json(HTTPStatus.OK, {"status": "ok", "version": "0.1.0"})
                 return
             if parsed.path == "/":
                 self.send_response(HTTPStatus.FOUND)

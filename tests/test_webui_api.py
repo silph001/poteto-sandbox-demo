@@ -61,6 +61,36 @@ def test_webui_http_lifecycle(tmp_path: Path) -> None:
         server.server_close()
 
 
+def test_stats_bar_counts_and_filter(tmp_path: Path) -> None:
+    from playwright.sync_api import sync_playwright
+
+    server = create_server("127.0.0.1", 0, tmp_path / "stats.db")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}/tasks")
+            assert page.get_by_test_id("stats-bar").count() == 1
+            page.get_by_test_id("task-input").fill("任务一")
+            page.get_by_test_id("add-task-btn").click()
+            page.get_by_test_id("todo-count").wait_for()
+            from playwright.sync_api import expect
+
+            expect(page.get_by_test_id("todo-count")).to_have_text("1")
+            page.get_by_test_id("toggle-btn").click()
+            expect(page.get_by_test_id("todo-count")).to_have_text("0")
+            expect(page.get_by_test_id("done-count")).to_have_text("1")
+            page.get_by_test_id("filter-status").select_option("todo")
+            expect(page.get_by_test_id("task-list").locator("li")).to_have_count(0)
+            expect(page.get_by_test_id("done-count")).to_have_text("1")
+            browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_empty_state(tmp_path: Path) -> None:
     from playwright.sync_api import sync_playwright
 

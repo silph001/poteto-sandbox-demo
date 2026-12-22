@@ -55,6 +55,10 @@ INDEX_HTML = """<!DOCTYPE html>
         <option value="done">已完成</option>
       </select>
     </div>
+    <div class="row" data-testid="stats-bar">
+      <span>待办：<span id="todo-count" data-testid="todo-count">0</span></span>
+      <span>已完成：<span id="done-count" data-testid="done-count">0</span></span>
+    </div>
     <div id="error-box" data-testid="error-box" class="error"></div>
     <div id="empty-state" data-testid="empty-state" hidden>暂无任务</div>
     <ul id="task-list" data-testid="task-list"></ul>
@@ -71,7 +75,14 @@ INDEX_HTML = """<!DOCTYPE html>
     async function loadTasks() {
       const qs = new URLSearchParams({ page: String(currentPage), page_size: "5" });
       if (currentStatus) qs.set("status", currentStatus);
-      const resp = await fetch(`/api/tasks?${qs.toString()}`);
+      const [resp, todoResp, doneResp] = await Promise.all([
+        fetch(`/api/tasks?${qs.toString()}`),
+        fetch("/api/tasks?status=todo&page=1&page_size=1"),
+        fetch("/api/tasks?status=done&page=1&page_size=1")
+      ]);
+      const [todo, done] = await Promise.all([todoResp.json(), doneResp.json()]);
+      document.getElementById("todo-count").textContent = todo.total;
+      document.getElementById("done-count").textContent = done.total;
       const data = await resp.json();
       const ul = document.getElementById("task-list");
       ul.innerHTML = "";

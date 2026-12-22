@@ -60,6 +60,7 @@ INDEX_HTML = """<!DOCTYPE html>
       <span>已完成：<span id="done-count" data-testid="done-count">0</span></span>
     </div>
     <div id="error-box" data-testid="error-box" class="error"></div>
+    <div id="empty-state" data-testid="empty-state" hidden>暂无任务</div>
     <ul id="task-list" data-testid="task-list"></ul>
     <div class="pager">
       <button id="prev-page" data-testid="prev-page">上一页</button>
@@ -85,6 +86,7 @@ INDEX_HTML = """<!DOCTYPE html>
       const data = await resp.json();
       const ul = document.getElementById("task-list");
       ul.innerHTML = "";
+      document.getElementById("empty-state").hidden = data.items.length > 0;
       for (const item of data.items) {
         const li = document.createElement("li");
         const span = document.createElement("span");
@@ -172,7 +174,7 @@ def create_server(host: str, port: int, db_path: str | Path) -> ThreadingHTTPSer
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             if parsed.path == "/healthz":
-                self._send_json(HTTPStatus.OK, {"status": "ok"})
+                self._send_json(HTTPStatus.OK, {"status": "ok", "version": "0.1.0"})
                 return
             if parsed.path == "/":
                 self.send_response(HTTPStatus.FOUND)

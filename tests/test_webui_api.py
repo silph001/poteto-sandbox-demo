@@ -18,7 +18,9 @@ def test_webui_http_lifecycle(tmp_path: Path) -> None:
         base = f"http://127.0.0.1:{port}"
         with urllib.request.urlopen(f"{base}/healthz") as resp:
             assert resp.status == 200
-            assert json.loads(resp.read().decode("utf-8")) == {"status": "ok"}
+            health = json.loads(resp.read().decode("utf-8"))
+            assert health["status"] == "ok"
+            assert health["version"] == "0.1.0"
 
         with urllib.request.urlopen(f"{base}/tasks") as resp:
             assert resp.status == 200
@@ -83,6 +85,30 @@ def test_stats_bar_counts_and_filter(tmp_path: Path) -> None:
             page.get_by_test_id("filter-status").select_option("todo")
             expect(page.get_by_test_id("task-list").locator("li")).to_have_count(0)
             expect(page.get_by_test_id("done-count")).to_have_text("1")
+            browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_empty_state(tmp_path: Path) -> None:
+    from playwright.sync_api import sync_playwright
+
+    server = create_server("127.0.0.1", 0, tmp_path / "empty.db")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}/tasks")
+            empty = page.get_by_test_id("empty-state")
+            empty.wait_for(state="visible")
+            assert "暂无任务" in empty.inner_text()
+            page.get_by_test_id("task-input").fill("新任务")
+            page.get_by_test_id("add-task-btn").click()
+            empty.wait_for(state="hidden")
+            assert "新任务" in page.get_by_test_id("task-list").inner_text()
             browser.close()
     finally:
         server.shutdown()

@@ -62,3 +62,7 @@ def test_delete_task_success_and_missing(tmp_path: Path) -> None:
     assert svc.delete_task(task.id) is True
     assert svc.list_tasks()["total"] == 0
     assert svc.delete_task(task.id) is False
+
+
+def test_fail_streak_probe_should_fail() -> None:
+    assert False, "intentional CI failure streak probe"

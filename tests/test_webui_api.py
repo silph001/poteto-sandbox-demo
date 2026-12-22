@@ -59,3 +59,27 @@ def test_webui_http_lifecycle(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_empty_state(tmp_path: Path) -> None:
+    from playwright.sync_api import sync_playwright
+
+    server = create_server("127.0.0.1", 0, tmp_path / "empty.db")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}/tasks")
+            empty = page.get_by_test_id("empty-state")
+            empty.wait_for(state="visible")
+            assert "暂无任务" in empty.inner_text()
+            page.get_by_test_id("task-input").fill("新任务")
+            page.get_by_test_id("add-task-btn").click()
+            empty.wait_for(state="hidden")
+            assert "新任务" in page.get_by_test_id("task-list").inner_text()
+            browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()

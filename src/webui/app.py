@@ -56,6 +56,7 @@ INDEX_HTML = """<!DOCTYPE html>
       </select>
     </div>
     <div id="error-box" data-testid="error-box" class="error"></div>
+    <div id="empty-state" data-testid="empty-state" hidden>暂无任务</div>
     <ul id="task-list" data-testid="task-list"></ul>
     <div class="pager">
       <button id="prev-page" data-testid="prev-page">上一页</button>
@@ -74,6 +75,7 @@ INDEX_HTML = """<!DOCTYPE html>
       const data = await resp.json();
       const ul = document.getElementById("task-list");
       ul.innerHTML = "";
+      document.getElementById("empty-state").hidden = data.items.length > 0;
       for (const item of data.items) {
         const li = document.createElement("li");
         const span = document.createElement("span");

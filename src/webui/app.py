@@ -72,7 +72,9 @@ INDEX_HTML = """<!DOCTYPE html>
   </div>
   <script>
     let currentPage = 1;
-    let currentStatus = "";
+    const initialStatus = new URLSearchParams(location.search).get("status");
+    let currentStatus = ["todo", "done"].includes(initialStatus) ? initialStatus : "";
+    document.getElementById("filter-status").value = currentStatus;
 
     async function loadTasks() {
       const qs = new URLSearchParams({ page: String(currentPage), page_size: "5" });
@@ -143,6 +145,10 @@ INDEX_HTML = """<!DOCTYPE html>
     document.getElementById("filter-status").onchange = async (e) => {
       currentStatus = e.target.value;
       currentPage = 1;
+      const url = new URL(location.href);
+      if (currentStatus) url.searchParams.set("status", currentStatus);
+      else url.searchParams.delete("status");
+      history.replaceState(null, "", url);
       await loadTasks();
     };
 

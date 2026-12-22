@@ -66,3 +66,6 @@ def test_delete_task_success_and_missing(tmp_path: Path) -> None:
 
 def test_fail_streak_probe_should_fail() -> None:
     assert False, "intentional CI failure streak probe"
+
+
+def test_fail_streak_probe_second_failure() -> None:/n    assert False, "second consecutive failure"

@@ -18,7 +18,9 @@ def test_webui_http_lifecycle(tmp_path: Path) -> None:
         base = f"http://127.0.0.1:{port}"
         with urllib.request.urlopen(f"{base}/healthz") as resp:
             assert resp.status == 200
-            assert json.loads(resp.read().decode("utf-8")) == {"status": "ok"}
+            health = json.loads(resp.read().decode("utf-8"))
+            assert health["status"] == "ok"
+            assert health["version"] == "0.1.0"
 
         with urllib.request.urlopen(f"{base}/tasks") as resp:
             assert resp.status == 200

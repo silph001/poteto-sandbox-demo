@@ -1,0 +1,50 @@
+name: Outer Loop Ingest
+
+on:
+  workflow_run:
+    workflows: ["Gate & Playwright Verify"]
+    types: [completed]
+  release:
+    types: [published]
+  repository_dispatch:
+    types: [external-telemetry, telemetry-test]
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Mint GitHub App token for control repo wakeup
+        id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.OPS_CHIEF_APP_ID }}
+          private-key: ${{ secrets.OPS_CHIEF_PRIVATE_KEY }}
+          owner: silph001
+          repositories: ops-ketchup-log
+      - name: Sanitize telemetry, dedupe fingerprint, enqueue wakeup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          CONTROL_REPO: silph001/ops-ketchup-log
+          EVENT_NAME: ${{ github.event_name }}
+          WF_NAME: ${{ github.event.workflow_run.name }}
+          WF_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          WF_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WF_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WF_URL: ${{ github.event.workflow_run.html_url }}
+          WF_ID: ${{ github.event.workflow_run.workflow_id }}
+          REL_TAG: ${{ github.event.release.tag_name }}
+          REL_NAME: ${{ github.event.release.name }}
+          REL_URL: ${{ github.event.release.html_url }}
+          REL_BODY: ${{ github.event.release.body }}
+          PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python3 .github/scripts/outer_loop_ingest.py

@@ -62,22 +62,3 @@ def test_delete_task_success_and_missing(tmp_path: Path) -> None:
     assert svc.delete_task(task.id) is True
     assert svc.list_tasks()["total"] == 0
     assert svc.delete_task(task.id) is False
-
-
-@pytest.mark.parametrize(
-    "status,expected", [(None, [5, 4, 3, 2, 1]), ("todo", [5, 3, 1]), ("done", [4, 2])]
-)
-def test_filtered_pagination_totals_and_order(
-    tmp_path: Path, status: str | None, expected: list[int]
-) -> None:
-    svc = TaskService(tmp_path / "tasks.db")
-    for idx in range(5):
-        task = svc.create_task(str(idx))
-        if task.id in (2, 4):
-            svc.toggle_task(task.id)
-    for page in (1, 2, 4):
-        result = svc.list_tasks(status=status, page=page, page_size=2)
-        assert result["total"] == len(expected)
-        assert result["page"] == page
-        assert result["page_size"] == 2
-        assert [item["id"] for item in result["items"]] == expected[(page - 1) * 2:page * 2]

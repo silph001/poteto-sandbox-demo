@@ -63,22 +63,28 @@ class TaskService:
         safe_size = max(1, min(page_size, 50))
         offset = (safe_page - 1) * safe_size
 
-        where = "WHERE status = ?" if status else ""
-        params: tuple[object, ...] = (status,) if status else ()
         with self._connect() as conn:
-            rows = conn.execute(
-                f"WITH filtered AS (SELECT id, title, status FROM tasks {where}), "
-                "page_rows AS (SELECT * FROM filtered ORDER BY id DESC LIMIT ? OFFSET ?) "
-                "SELECT page_rows.id, page_rows.title, page_rows.status, counts.cnt "
-                "FROM (SELECT COUNT(*) AS cnt FROM filtered) AS counts "
-                "LEFT JOIN page_rows ON 1 = 1 ORDER BY page_rows.id DESC",
-                (*params, safe_size, offset),
-            ).fetchall()
+            if status:
+                total_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM tasks WHERE status = ?",
+                    (status,),
+                ).fetchone()
+                rows = conn.execute(
+                    "SELECT id, title, status FROM tasks WHERE status = ? "
+                    "ORDER BY id DESC LIMIT ? OFFSET ?",
+                    (status, safe_size, offset),
+                ).fetchall()
+            else:
+                total_row = conn.execute("SELECT COUNT(*) AS cnt FROM tasks").fetchone()
+                rows = conn.execute(
+                    "SELECT id, title, status FROM tasks ORDER BY id DESC LIMIT ? OFFSET ?",
+                    (safe_size, offset),
+                ).fetchall()
 
-        total = int(rows[0]["cnt"])
+        total = int(total_row["cnt"]) if total_row else 0
         items = [
             Task(id=int(r["id"]), title=str(r["title"]), status=str(r["status"])).to_dict()
-            for r in rows if r["id"] is not None
+            for r in rows
         ]
         return {
             "items": items,

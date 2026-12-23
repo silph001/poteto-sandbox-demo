@@ -28,6 +28,22 @@ def test_reject_empty_title(tmp_path: Path) -> None:
         svc.create_task("   ")
 
 
+def test_strip_title_and_max_length_100(tmp_path: Path) -> None:
+    svc = TaskService(tmp_path / "tasks.db")
+    created = svc.create_task("  清理首尾空格 \t\n")
+    assert created.title == "清理首尾空格"
+    items = svc.list_tasks()["items"]
+    assert isinstance(items, list)
+    assert items[0]["title"] == "清理首尾空格"
+
+    exact = svc.create_task("  " + "a" * 100 + "  ")
+    assert exact.title == "a" * 100
+    assert len(exact.title) == 100
+
+    with pytest.raises(ValueError, match="100"):
+        svc.create_task("  " + "a" * 101 + "  ")
+
+
 def test_toggle_and_filter_tasks(tmp_path: Path) -> None:
     svc = TaskService(tmp_path / "tasks.db")
     t1 = svc.create_task("任务 A")

@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -168,6 +169,7 @@ INDEX_HTML = """<!DOCTYPE html>
 
 def create_server(host: str, port: int, db_path: str | Path) -> ThreadingHTTPServer:
     service = TaskService(db_path)
+    started_at = time.monotonic()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -192,7 +194,14 @@ def create_server(host: str, port: int, db_path: str | Path) -> ThreadingHTTPSer
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             if parsed.path == "/healthz":
-                self._send_json(HTTPStatus.OK, {"status": "ok", "version": "0.1.0"})
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "status": "ok",
+                        "version": "0.1.0",
+                        "uptime_seconds": max(0, int(time.monotonic() - started_at)),
+                    },
+                )
                 return
             if parsed.path == "/":
                 self.send_response(HTTPStatus.FOUND)

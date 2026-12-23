@@ -202,3 +202,34 @@ def test_filter_url_refresh_and_page_reset(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_app_footer_shows_version(tmp_path: Path) -> None:
+    from playwright.sync_api import expect, sync_playwright
+
+    server = create_server("127.0.0.1", 0, tmp_path / "footer.db")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with urllib.request.urlopen(f"{base}/tasks") as resp:
+            assert resp.status == 200
+            html = resp.read().decode("utf-8")
+            assert 'data-testid="app-footer"' in html
+            assert "v0.1.0" in html
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.goto(f"{base}/tasks")
+            footer = page.get_by_test_id("app-footer")
+            expect(footer).to_be_visible()
+            expect(footer).to_have_text("v0.1.0")
+            pager_box = page.get_by_test_id("page-indicator").bounding_box()
+            footer_box = footer.bounding_box()
+            assert pager_box is not None and footer_box is not None
+            assert footer_box["y"] > pager_box["y"]
+            browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()

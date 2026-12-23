@@ -21,6 +21,8 @@ def test_webui_http_lifecycle(tmp_path: Path) -> None:
             health = json.loads(resp.read().decode("utf-8"))
             assert health["status"] == "ok"
             assert health["version"] == "0.1.0"
+            assert isinstance(health["uptime_seconds"], int)
+            assert health["uptime_seconds"] >= 0
 
         with urllib.request.urlopen(f"{base}/tasks") as resp:
             assert resp.status == 200

@@ -157,3 +157,46 @@ def test_empty_state(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_filter_url_refresh_and_page_reset(tmp_path: Path) -> None:
+    from playwright.sync_api import expect, sync_playwright
+
+    server = create_server("127.0.0.1", 0, tmp_path / "filter.db")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        for index in range(6):
+            req = urllib.request.Request(
+                f"{base}/api/tasks", data=json.dumps({"title": f"task {index}"}).encode(),
+                headers={"Content-Type": "application/json"}, method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                task_id = json.load(resp)["id"]
+            if index == 0:
+                with urllib.request.urlopen(urllib.request.Request(
+                    f"{base}/api/tasks/{task_id}/toggle", method="POST"
+                )):
+                    pass
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.goto(f"{base}/tasks")
+            page.get_by_test_id("next-page").click()
+            expect(page.get_by_test_id("page-indicator")).to_contain_text("第 2 页")
+            page.get_by_test_id("filter-status").select_option("done")
+            expect(page).to_have_url(f"{base}/tasks?status=done")
+            expect(page.get_by_test_id("page-indicator")).to_contain_text("第 1 页")
+            expect(page.get_by_test_id("task-list").locator("li")).to_have_count(1)
+            expect(page.get_by_test_id("task-list")).to_contain_text("task 0")
+            page.reload()
+            expect(page.get_by_test_id("filter-status")).to_have_value("done")
+            expect(page.get_by_test_id("task-list").locator("li")).to_have_count(1)
+            expect(page.get_by_test_id("task-list")).to_contain_text("task 0")
+            result = page.get_by_test_id("task-list").inner_text()
+            print(f"URL={page.url}; filter=done; list={result}")
+            browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()

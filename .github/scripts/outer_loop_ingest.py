@@ -52,7 +52,16 @@ def sanitize(text: str, limit: int = 4000) -> str:
     s = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "&lt;email&gt;", s)
     s = re.sub(r"\b(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})\b", "&lt;github-token&gt;", s)
     s = re.sub(r"\b(AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b", "&lt;cloud-key&gt;", s)
+    urls: list[str] = []
+
+    def _stash_url(match: re.Match) -> str:
+        urls.append(match.group(0))
+        return f"__URL_STASH_{len(urls) - 1}__"
+
+    s = re.sub(r"https?://[^\s<>\"']+", _stash_url, s)
     s = re.sub(r"\b[A-Za-z0-9+/_-]{48,}={0,2}\b", "&lt;long-blob&gt;", s)
+    for idx, url in enumerate(urls):
+        s = s.replace(f"__URL_STASH_{idx}__", url)
     s = s.replace("```", "` ` `")
     if len(s) > limit:
         s = s[: limit - 16] + "\n...<truncated>..."
@@ -99,9 +108,10 @@ def build_event(token: str, repo: str, env: dict) -> dict | None:
         if conclusion not in FAIL_CONCLUSIONS:
             log(f"workflow_run conclusion={conclusion}; not a failure, skip")
             return None
-        branch = env.get("WF_HEAD_BRANCH", "") or "main"
-        streak = count_consecutive_failures(token, repo, env.get("WF_ID", ""), branch)
-        severity = "sev:urgent" if streak >= SEV_URGENT_AFTER else "sev:normal"
+        branch = env.get("WF_HEAD_BRANCH", "")
+        streak = count_consecutive_failures(token, repo, env.get("WF_ID", ""), branch) if branch else 1
+        urgent = branch == "main" and streak >= SEV_URGENT_AFTER
+        severity = "sev:urgent" if urgent else "sev:normal"
         kind = "ci-failure"
         key = f"{env.get('WF_ID')}:{branch}:{env.get('WF_HEAD_SHA')}"
         telemetry = {
@@ -112,7 +122,7 @@ def build_event(token: str, repo: str, env: dict) -> dict | None:
             "head_sha": env.get("WF_HEAD_SHA", ""),
             "run_url": env.get("WF_URL", ""),
             "consecutive_failures": streak,
-            "urgent_whitelist": streak >= SEV_URGENT_AFTER,
+            "urgent_whitelist": urgent,
         }
         title = f"[triage-raw] CI 连续失败 {streak} 次: {env.get('WF_NAME', 'workflow')} ({branch})"
         labels = ["triage-raw", f"kind:{kind}", severity]

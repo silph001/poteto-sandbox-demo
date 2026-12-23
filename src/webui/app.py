@@ -40,6 +40,7 @@ INDEX_HTML = """<!DOCTYPE html>
     .done { text-decoration: line-through; color: #6b7280; }
     .pager { display: flex; justify-content: space-between; align-items: center;
              margin-top: 14px; font-size: 14px; }
+    .footer { text-align: center; margin-top: 12px; font-size: 12px; color: #6b7280; }
   </style>
 </head>
 <body>
@@ -71,6 +72,7 @@ INDEX_HTML = """<!DOCTYPE html>
       <button id="next-page" data-testid="next-page">下一页</button>
     </div>
   </div>
+  <footer class="footer" data-testid="app-footer">v0.1.0</footer>
   <script>
     let currentPage = 1;
     const initialStatus = new URLSearchParams(location.search).get("status");

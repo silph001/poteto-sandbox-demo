@@ -40,8 +40,8 @@ class TaskService:
         cleaned = title.strip()
         if not cleaned:
             raise ValueError("任务标题不能为空")
-        if len(cleaned) > 120:
-            raise ValueError("任务标题不能超过 120 字")
+        if len(cleaned) > 100:
+            raise ValueError("任务标题不能超过 100 字")
         with self._connect() as conn:
             cur = conn.execute(
                 "INSERT INTO tasks (title, status) VALUES (?, 'todo')",

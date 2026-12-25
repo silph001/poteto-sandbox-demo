@@ -20,6 +20,15 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Ensure PR Base Ref Available
+        if: github.event_name == 'pull_request' && github.base_ref != ''
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if git rev-parse --verify --quiet "refs/remotes/origin/${BASE_REF}" >/dev/null; then
+            exit 0
+          fi
+          git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true

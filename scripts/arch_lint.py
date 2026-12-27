@@ -12,7 +12,9 @@ import subprocess
 import sys
 import tokenize
 from dataclasses import dataclass
+from http import HTTPStatus
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE_FILE = ROOT / ".arch_lint_baseline.json"
@@ -48,7 +50,8 @@ class Violation:
         }
 
 
-def _git_changed_files() -> set[str]:
+def _git_changed_files(base_ref: str = "HEAD") -> set[str]:
+    out: set[str] = set()
     try:
         proc = subprocess.run(
             ["git", "status", "--porcelain"],
@@ -57,16 +60,23 @@ def _git_changed_files() -> set[str]:
             text=True,
             check=False,
         )
-        if proc.returncode != 0:
-            return set()
-        out: set[str] = set()
-        for line in proc.stdout.splitlines():
-            if len(line) >= 4:
-                path_part = line[3:].strip().split(" -> ")[-1]
-                out.add(path_part.replace("\\", "/"))
-        return out
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                if len(line) >= 4:
+                    path_part = line[3:].strip().split(" -> ")[-1]
+                    out.add(path_part.replace("\\", "/"))
     except FileNotFoundError:
-        return set()
+        pass
+    target = "HEAD" if base_ref == "HEAD" else _merge_base(base_ref)
+    proc = _git(["diff", "--name-only", target])
+    if proc and proc.returncode == 0:
+        for line in proc.stdout.splitlines():
+            rel = line.strip().replace("\\", "/")
+            if rel:
+                out.add(rel)
+    for rel in _untracked_py_files():
+        out.add(rel)
+    return out
 
 
 def _git(args: list[str]) -> subprocess.CompletedProcess[str] | None:
@@ -235,21 +245,814 @@ def check_docs_sync() -> list[Violation]:
     return violations
 
 
+_STATUS_DOMAIN = frozenset(range(100, 600))
+_ALL_4XX = frozenset(range(400, 500))
+_HTTP_STATUS_INT = {member.name: int(member.value) for member in HTTPStatus}
+_STATUS_ATTRS = {"status_code", "status", "code"}
+_STATUS_NAMES = {"status_code", "code"}
+_EXEMPT_EXCEPTIONS = {"KeyboardInterrupt", "SystemExit", "GeneratorExit"}
+_LOGGER_METHODS = {
+    "debug",
+    "info",
+    "warning",
+    "warn",
+    "error",
+    "exception",
+    "critical",
+    "fatal",
+    "log",
+}
+
+
+def _http_status_int(node: ast.AST) -> int | None:
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool) or not isinstance(node.value, int):
+            return None
+        return int(node.value)
+    if isinstance(node, ast.Attribute):
+        if node.attr == "value":
+            return _http_status_int(node.value)
+        if node.attr in _HTTP_STATUS_INT:
+            return _HTTP_STATUS_INT[node.attr]
+    return None
+
+
+def _is_status_expr(node: ast.AST) -> bool:
+    if isinstance(node, ast.Attribute):
+        return node.attr in _STATUS_ATTRS
+    if isinstance(node, ast.Name):
+        return node.id in _STATUS_NAMES
+    return False
+
+
+def _contains_status_expr(node: ast.AST) -> bool:
+    return any(
+        isinstance(sub, (ast.Attribute, ast.Name)) and _is_status_expr(sub)
+        for sub in ast.walk(node)
+    )
+
+
+def _eval_status_int_expr(node: ast.AST, code: int) -> int | None:
+    literal = _http_status_int(node)
+    if literal is not None:
+        return literal
+    if _is_status_expr(node):
+        return code
+    if isinstance(node, ast.BinOp):
+        left = _eval_status_int_expr(node.left, code)
+        right = _eval_status_int_expr(node.right, code)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.FloorDiv):
+            return left // right if right else None
+        if isinstance(node.op, ast.Mod):
+            return left % right if right else None
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+    return None
+
+
+def _code_container(node: ast.AST) -> frozenset[int] | None:
+    if isinstance(node, ast.Call):
+        func = node.func
+        if isinstance(func, ast.Name) and func.id == "range":
+            values: list[int] = []
+            for arg in node.args:
+                if (
+                    isinstance(arg, ast.Constant)
+                    and isinstance(arg.value, int)
+                    and not isinstance(arg.value, bool)
+                ):
+                    values.append(int(arg.value))
+                else:
+                    return None
+            if 1 <= len(values) <= 3:
+                return frozenset(range(*values))
+            return None
+        return None
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        out: set[int] = set()
+        for elt in node.elts:
+            if (
+                isinstance(elt, ast.Constant)
+                and isinstance(elt.value, int)
+                and not isinstance(elt.value, bool)
+            ):
+                out.add(int(elt.value))
+            else:
+                return None
+        return frozenset(out)
+    return None
+
+
+def _compare_sets(
+    left_node: ast.AST, op: ast.cmpop, right_node: ast.AST
+) -> tuple[frozenset[int], frozenset[int]]:
+    horizon = (frozenset(_STATUS_DOMAIN), frozenset(_STATUS_DOMAIN))
+    if not (_contains_status_expr(left_node) or _contains_status_expr(right_node)):
+        return horizon
+    if isinstance(op, (ast.Is, ast.IsNot)):
+        if isinstance(left_node, ast.Constant) and left_node.value is None:
+            other = right_node
+        elif isinstance(right_node, ast.Constant) and right_node.value is None:
+            other = left_node
+        else:
+            return horizon
+        if not _contains_status_expr(other):
+            return horizon
+        if isinstance(op, ast.Is):
+            return (frozenset(), frozenset(_STATUS_DOMAIN))
+        return (frozenset(_STATUS_DOMAIN), frozenset())
+    if isinstance(op, (ast.In, ast.NotIn)):
+        if not (_contains_status_expr(left_node) and not _contains_status_expr(right_node)):
+            return horizon
+        container = _code_container(right_node)
+        if container is None:
+            return horizon
+        true_set: set[int] = set()
+        false_set: set[int] = set()
+        for code in _STATUS_DOMAIN:
+            value = _eval_status_int_expr(left_node, code)
+            if value is None:
+                return horizon
+            hit = value in container
+            if isinstance(op, ast.NotIn):
+                hit = not hit
+            (true_set if hit else false_set).add(code)
+        return (frozenset(true_set), frozenset(false_set))
+    true_set = set()
+    false_set = set()
+    for code in _STATUS_DOMAIN:
+        left = _eval_status_int_expr(left_node, code)
+        right = _eval_status_int_expr(right_node, code)
+        if left is None or right is None:
+            return horizon
+        if isinstance(op, ast.Eq):
+            hit = left == right
+        elif isinstance(op, ast.NotEq):
+            hit = left != right
+        elif isinstance(op, ast.Lt):
+            hit = left < right
+        elif isinstance(op, ast.LtE):
+            hit = left <= right
+        elif isinstance(op, ast.Gt):
+            hit = left > right
+        elif isinstance(op, ast.GtE):
+            hit = left >= right
+        else:
+            return horizon
+        (true_set if hit else false_set).add(code)
+    return (frozenset(true_set), frozenset(false_set))
+
+
+def _eval_cond(node: ast.AST) -> tuple[frozenset[int], frozenset[int]]:
+    horizon = frozenset(_STATUS_DOMAIN)
+    if isinstance(node, ast.BoolOp):
+        parts = [_eval_cond(value) for value in node.values]
+        if isinstance(node.op, ast.And):
+            true_set = horizon
+            false_set: frozenset[int] = frozenset()
+            for part_true, part_false in parts:
+                true_set = true_set & part_true
+                false_set = false_set | part_false
+            return (frozenset(true_set), frozenset(false_set))
+        true_set = frozenset()
+        false_set = horizon
+        for part_true, part_false in parts:
+            true_set = true_set | part_true
+            false_set = false_set & part_false
+        return (frozenset(true_set), frozenset(false_set))
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        true_set, false_set = _eval_cond(node.operand)
+        return (false_set, true_set)
+    if isinstance(node, ast.Compare):
+        parts = []
+        current = node.left
+        for op, comparator in zip(node.ops, node.comparators):
+            parts.append(_compare_sets(current, op, comparator))
+            current = comparator
+        true_set = horizon
+        false_set = frozenset()
+        for part_true, part_false in parts:
+            true_set = true_set & part_true
+            false_set = false_set | part_false
+        return (frozenset(true_set), frozenset(false_set))
+    return (horizon, horizon)
+
+
+def _cond_sets(node: ast.AST) -> tuple[frozenset[int], frozenset[int]] | None:
+    if not _contains_status_expr(node):
+        return None
+    return _eval_cond(node)
+
+
+def _is_empty_value(node: ast.AST | None) -> bool:
+    if node is None:
+        return True
+    if isinstance(node, ast.Constant):
+        value = node.value
+        if value is None or value is False or value == "" or value == b"":
+            return True
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0:
+            return True
+        return False
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)) and not node.elts:
+        return True
+    if isinstance(node, ast.Dict) and not node.keys:
+        return True
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id
+        in {"list", "dict", "set", "tuple", "str", "bytes", "bytearray", "frozenset"}
+        and not node.args
+        and not node.keywords
+    ):
+        return True
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.Or):
+            return all(_is_empty_value(value) for value in node.values)
+        if isinstance(node.op, ast.And):
+            return any(_is_empty_value(value) for value in node.values)
+    if isinstance(node, ast.IfExp):
+        return _is_empty_value(node.body) and _is_empty_value(node.orelse)
+    return False
+
+
+def _is_empty_return(node: ast.AST) -> bool:
+    if isinstance(node, ast.Return):
+        return _is_empty_value(node.value)
+    return _is_empty_value(node)
+
+
+def _is_trivial_assert(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and bool(node.value)
+
+
+def _receiver_text(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id.lower()
+    if isinstance(node, ast.Attribute):
+        return f"{_receiver_text(node.value)}.{node.attr}".lower()
+    if isinstance(node, ast.Call):
+        return _receiver_text(node.func)
+    return ""
+
+
+def _is_handling_call(node: ast.Call) -> bool:
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id.lower() in {"print", "warn", "exit", "quit"}
+    if not isinstance(func, ast.Attribute):
+        return False
+    attr = func.attr.lower()
+    receiver = _receiver_text(func.value)
+    if attr == "raise_for_status":
+        return True
+    if attr in _LOGGER_METHODS and "log" in receiver:
+        return True
+    if attr in {"exit", "_exit"} and ("sys" in receiver or "os" in receiver):
+        return True
+    if attr in {"warn", "print_exc", "print"}:
+        return True
+    if attr in {
+        "write",
+        "writelines",
+        "respond",
+        "notify",
+        "alert",
+        "emit",
+        "report",
+        "record",
+    }:
+        return True
+    return "send" in attr
+
+
+def _is_handler_call(node: ast.Call) -> bool:
+    return _is_handling_call(node)
+
+
+def _is_suppress_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        return func.attr == "suppress"
+    if isinstance(func, ast.Name):
+        return func.id == "suppress"
+    return False
+
+
+def _handler_type_names(handler: ast.ExceptHandler) -> list[str]:
+    node = handler.type
+    if node is None:
+        return []
+    names: list[str] = []
+
+    def collect(current: ast.AST) -> None:
+        if isinstance(current, ast.Tuple):
+            for elt in current.elts:
+                collect(elt)
+        elif isinstance(current, ast.Name):
+            names.append(current.id)
+        elif isinstance(current, ast.Attribute):
+            names.append(current.attr)
+        else:
+            names.append("")
+
+    collect(node)
+    return names
+
+
+def _handler_exempt(handler: ast.ExceptHandler) -> bool:
+    names = _handler_type_names(handler)
+    return bool(names) and all(name in _EXEMPT_EXCEPTIONS for name in names)
+
+
+def _catches_http(handler: ast.ExceptHandler) -> bool:
+    if handler.type is None:
+        return True
+    names = _handler_type_names(handler)
+    return any(name in {"HTTPError", "Exception", "BaseException"} for name in names)
+
+
+def _pattern_irrefutable(pattern: ast.AST) -> bool:
+    if isinstance(pattern, ast.MatchAs) and pattern.pattern is None:
+        return True
+    if isinstance(pattern, ast.MatchOr):
+        return any(_pattern_irrefutable(item) for item in pattern.patterns)
+    return False
+
+
+def _pattern_codes(pattern: ast.AST) -> frozenset[int]:
+    if isinstance(pattern, ast.MatchValue):
+        value = _http_status_int(pattern.value)
+        if value is not None:
+            return frozenset({value}) if value in _STATUS_DOMAIN else frozenset()
+        if isinstance(pattern.value, ast.Constant):
+            return frozenset()
+        return frozenset(_STATUS_DOMAIN)
+    if isinstance(pattern, ast.MatchSingleton):
+        return frozenset()
+    if isinstance(pattern, ast.MatchAs):
+        if pattern.pattern is None:
+            return frozenset(_STATUS_DOMAIN)
+        return _pattern_codes(pattern.pattern)
+    if isinstance(pattern, ast.MatchOr):
+        out: frozenset[int] = frozenset()
+        for item in pattern.patterns:
+            out |= _pattern_codes(item)
+        return out
+    return frozenset(_STATUS_DOMAIN)
+
+
+def _flow_stmts(
+    stmts: list[ast.stmt],
+    initial_handled: bool = False,
+    in_loop: bool = False,
+) -> set[tuple[str, bool]]:
+    outcomes: set[tuple[str, bool]] = {("fall", initial_handled)}
+    for stmt in stmts:
+        next_out: set[tuple[str, bool]] = set()
+        for kind, handled in outcomes:
+            if kind != "fall":
+                next_out.add((kind, handled))
+            else:
+                next_out.update(_flow_stmt(stmt, handled, in_loop))
+        outcomes = next_out
+    return outcomes
+
+
+def _flow_finally_generic(
+    base: set[tuple[str, bool]],
+    finalbody: list[ast.stmt],
+    in_loop: bool,
+) -> set[tuple[str, bool]]:
+    combined: set[tuple[str, bool]] = set()
+    for kind, handled in base:
+        fin_out = _flow_stmts(finalbody, False, in_loop)
+        fin_falls = [fh for fk, fh in fin_out if fk == "fall"]
+        fin_terms = {(fk, fh) for fk, fh in fin_out if fk != "fall"}
+        for fh in fin_falls:
+            combined.add((kind, handled or fh))
+        combined |= fin_terms
+    return combined
+
+
+def _flow_stmt(stmt: ast.stmt, handled: bool, in_loop: bool) -> set[tuple[str, bool]]:
+    if isinstance(stmt, ast.Expr):
+        if isinstance(stmt.value, ast.Call) and _is_handling_call(stmt.value):
+            return {("fall", True)}
+        return {("fall", handled)}
+    if isinstance(stmt, ast.Raise):
+        return {("raise", handled)}
+    if isinstance(stmt, ast.Assert):
+        if _is_trivial_assert(stmt.test):
+            return {("fall", handled)}
+        return {("fall", True)}
+    if isinstance(stmt, ast.Return):
+        if _is_empty_value(stmt.value):
+            return {("ret_empty", handled)}
+        return {("ret_value", True)}
+    if isinstance(stmt, ast.Break):
+        return {("break", handled)}
+    if isinstance(stmt, ast.Continue):
+        return {("continue", handled)}
+    if isinstance(stmt, ast.If):
+        body_out = _flow_stmts(stmt.body, handled, in_loop)
+        if stmt.orelse:
+            else_out = _flow_stmts(stmt.orelse, handled, in_loop)
+        else:
+            else_out = {("fall", handled)}
+        return body_out | else_out
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        body_out = _flow_stmts(stmt.body, handled, in_loop)
+        if any(_is_suppress_call(item.context_expr) for item in stmt.items):
+            return {
+                ("fall", h) if kind == "raise" else (kind, h)
+                for kind, h in body_out
+            }
+        return body_out
+    if isinstance(stmt, (ast.Try, ast.TryStar)):
+        body_out = _flow_stmts(stmt.body, handled, in_loop)
+        result = {item for item in body_out if item[0] != "fall"}
+        falls = [item[1] for item in body_out if item[0] == "fall"]
+        if stmt.orelse:
+            for fall_handled in falls:
+                result |= _flow_stmts(stmt.orelse, fall_handled, in_loop)
+        else:
+            result |= {("fall", fall_handled) for fall_handled in falls}
+        for handler in stmt.handlers:
+            result |= _flow_stmts(handler.body, handled, in_loop)
+        if stmt.finalbody:
+            result = _flow_finally_generic(result, stmt.finalbody, in_loop)
+        return result
+    if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+        body_out = _flow_stmts(stmt.body, handled, True)
+        result: set[tuple[str, bool]] = set()
+        for kind, item_handled in body_out:
+            if kind in {"break", "continue"}:
+                result.add(("fall", item_handled))
+            else:
+                result.add((kind, item_handled))
+        result.add(("fall", handled))
+        if stmt.orelse:
+            result |= _flow_stmts(stmt.orelse, handled, in_loop)
+        return result
+    if isinstance(stmt, ast.Match):
+        result = set()
+        irrefutable = False
+        for case in stmt.cases:
+            result |= _flow_stmts(case.body, handled, in_loop)
+            if case.guard is None and _pattern_irrefutable(case.pattern):
+                irrefutable = True
+        if not irrefutable:
+            result.add(("fall", handled))
+        return result
+    return {("fall", handled)}
+
+
+def _is_silent_outcomes(outcomes: set[tuple[str, bool]]) -> bool:
+    for kind, handled in outcomes:
+        if kind in {"raise", "ret_value"} or handled:
+            continue
+        return True
+    return False
+
+
+def _body_has_handling(body: list[ast.stmt]) -> bool:
+    return not _is_silent_outcomes(_flow_stmts(body))
+
+
+def _emit4_branch_silent(
+    outcomes: set[tuple[str, frozenset[int], bool]],
+    lineno: int,
+    emit: Any,
+) -> set[tuple[str, frozenset[int], bool]]:
+    cleaned: set[tuple[str, frozenset[int], bool]] = set()
+    for kind, statuses, handled in outcomes:
+        if kind in {"fall", "break", "continue"} and statuses and not handled:
+            emit(statuses, lineno)
+            cleaned.add((kind, frozenset(), handled))
+        else:
+            cleaned.add((kind, statuses, handled))
+    return cleaned
+
+
+def _flow4_stmts(
+    stmts: list[ast.stmt],
+    incoming: frozenset[int],
+    emit: Any,
+    initial_handled: bool = False,
+) -> set[tuple[str, frozenset[int], bool]]:
+    states: set[tuple[frozenset[int], bool]] = {(incoming, initial_handled)}
+    terminals: set[tuple[str, frozenset[int], bool]] = set()
+    for stmt in stmts:
+        next_states: set[tuple[frozenset[int], bool]] = set()
+        for active, handled in states:
+            for kind, statuses, item_handled in _flow4_stmt(stmt, active, handled, emit):
+                if kind == "fall":
+                    next_states.add((statuses, item_handled))
+                else:
+                    terminals.add((kind, statuses, item_handled))
+        states = next_states
+        if not states:
+            break
+    outcomes = set(terminals)
+    for active, handled in states:
+        outcomes.add(("fall", active, handled))
+    return outcomes
+
+
+def _flow4_match(
+    stmt: ast.Match,
+    active: frozenset[int],
+    handled: bool,
+    emit: Any,
+) -> set[tuple[str, frozenset[int], bool]]:
+    if _is_status_expr(stmt.subject):
+        base = active if active else _ALL_4XX
+        remaining = frozenset(base)
+        outcomes: set[tuple[str, frozenset[int], bool]] = set()
+        for case in stmt.cases:
+            codes = _pattern_codes(case.pattern)
+            matched = frozenset(codes & remaining)
+            body_out = _flow4_stmts(case.body, matched, emit, initial_handled=handled)
+            if matched:
+                body_out = _emit4_branch_silent(body_out, stmt.lineno, emit)
+            outcomes |= body_out
+            if case.guard is None:
+                remaining = remaining - matched
+            else:
+                outcomes.add(("fall", matched, handled))
+        if remaining:
+            outcomes.add(("fall", remaining, False))
+        return outcomes
+    outcomes = set()
+    irrefutable = False
+    for case in stmt.cases:
+        outcomes |= _flow4_stmts(case.body, active, emit, initial_handled=handled)
+        if case.guard is None and _pattern_irrefutable(case.pattern):
+            irrefutable = True
+    if not irrefutable:
+        outcomes.add(("fall", active, handled))
+    return outcomes
+
+
+def _flow4_try(
+    stmt: ast.Try | ast.TryStar,
+    active: frozenset[int],
+    handled: bool,
+    emit: Any,
+) -> set[tuple[str, frozenset[int], bool]]:
+    body_out = _flow4_stmts(stmt.body, active, emit, initial_handled=handled)
+    result = {item for item in body_out if item[0] != "fall"}
+    falls = [
+        (statuses, item_handled)
+        for kind, statuses, item_handled in body_out
+        if kind == "fall"
+    ]
+    if stmt.orelse:
+        for statuses, item_handled in falls:
+            result |= _flow4_stmts(
+                stmt.orelse, statuses, emit, initial_handled=item_handled
+            )
+    else:
+        result |= {("fall", statuses, item_handled) for statuses, item_handled in falls}
+    for handler in stmt.handlers:
+        if _catches_http(handler):
+            handler_out = _flow4_stmts(
+                handler.body, _ALL_4XX, emit, initial_handled=False
+            )
+            cleaned: set[tuple[str, frozenset[int], bool]] = set()
+            for kind, statuses, item_handled in handler_out:
+                if (
+                    kind in {"fall", "break", "continue"}
+                    and statuses
+                    and not item_handled
+                ):
+                    emit(statuses, handler.lineno)
+                    cleaned.add((kind, frozenset(), item_handled))
+                else:
+                    cleaned.add((kind, statuses, item_handled))
+            result |= cleaned
+        else:
+            result |= _flow4_stmts(handler.body, active, emit, initial_handled=handled)
+    if stmt.finalbody:
+        combined: set[tuple[str, frozenset[int], bool]] = set()
+        for kind, statuses, item_handled in result:
+            fin_out = _flow4_stmts(stmt.finalbody, statuses, emit, initial_handled=False)
+            fin_falls = [
+                (f_statuses, f_handled)
+                for f_kind, f_statuses, f_handled in fin_out
+                if f_kind == "fall"
+            ]
+            fin_terms = {item for item in fin_out if item[0] != "fall"}
+            for f_statuses, f_handled in fin_falls:
+                merged_statuses = (statuses | f_statuses) if f_statuses else statuses
+                combined.add((kind, merged_statuses, item_handled or f_handled))
+            combined |= fin_terms
+        result = combined
+    return result
+
+
+def _flow4_stmt(
+    stmt: ast.stmt,
+    active: frozenset[int],
+    handled: bool,
+    emit: Any,
+) -> set[tuple[str, frozenset[int], bool]]:
+    if isinstance(stmt, ast.Expr):
+        if isinstance(stmt.value, ast.Call) and _is_handling_call(stmt.value):
+            return {("fall", frozenset(), False)}
+        return {("fall", active, handled)}
+    if isinstance(stmt, ast.Raise):
+        return {("raise", active, handled)}
+    if isinstance(stmt, ast.Assert):
+        if _is_trivial_assert(stmt.test):
+            return {("fall", active, handled)}
+        return {("fall", frozenset(), handled)}
+    if isinstance(stmt, ast.Return):
+        if _is_empty_value(stmt.value):
+            if active and not handled:
+                emit(active, stmt.lineno)
+            return {("ret_empty", active, handled)}
+        return {("ret_value", frozenset(), True)}
+    if isinstance(stmt, ast.Break):
+        return {("break", active, handled)}
+    if isinstance(stmt, ast.Continue):
+        return {("continue", active, handled)}
+    if isinstance(stmt, ast.If):
+        sets = _cond_sets(stmt.test)
+        if sets is not None:
+            base = active if active else _ALL_4XX
+            true_set = frozenset(sets[0] & base)
+            false_set = frozenset(sets[1] & base)
+            true_out = _flow4_stmts(
+                stmt.body, true_set, emit, initial_handled=handled
+            )
+            if true_set:
+                true_out = _emit4_branch_silent(true_out, stmt.lineno, emit)
+            if stmt.orelse:
+                false_out = _flow4_stmts(
+                    stmt.orelse, false_set, emit, initial_handled=handled
+                )
+                if false_set:
+                    false_out = _emit4_branch_silent(false_out, stmt.lineno, emit)
+            else:
+                false_out = {("fall", false_set, handled)}
+            return true_out | false_out
+        true_out = _flow4_stmts(stmt.body, active, emit, initial_handled=handled)
+        if stmt.orelse:
+            false_out = _flow4_stmts(
+                stmt.orelse, active, emit, initial_handled=handled
+            )
+        else:
+            false_out = {("fall", active, handled)}
+        return true_out | false_out
+    if isinstance(stmt, ast.Match):
+        return _flow4_match(stmt, active, handled, emit)
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        body_out = _flow4_stmts(stmt.body, active, emit, initial_handled=handled)
+        if any(_is_suppress_call(item.context_expr) for item in stmt.items):
+            return {
+                ("fall", statuses, item_handled)
+                if kind == "raise"
+                else (kind, statuses, item_handled)
+                for kind, statuses, item_handled in body_out
+            }
+        return body_out
+    if isinstance(stmt, (ast.Try, ast.TryStar)):
+        return _flow4_try(stmt, active, handled, emit)
+    if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+        body_out = _flow4_stmts(stmt.body, active, emit, initial_handled=handled)
+        result: set[tuple[str, frozenset[int], bool]] = set()
+        for kind, statuses, item_handled in body_out:
+            if kind in {"break", "continue"}:
+                result.add(("fall", statuses, item_handled))
+            else:
+                result.add((kind, statuses, item_handled))
+        result.add(("fall", active, handled))
+        if stmt.orelse:
+            result |= _flow4_stmts(
+                stmt.orelse, active, emit, initial_handled=handled
+            )
+        return result
+    return {("fall", active, handled)}
+
+
+def _check_4xx(rel: str, tree: ast.AST) -> list[Violation]:
+    violations: list[Violation] = []
+
+    def emit(statuses: frozenset[int], lineno: int) -> None:
+        in_4xx = sorted(code for code in statuses if 400 <= code <= 499)
+        if not in_4xx:
+            return
+        violations.append(
+            Violation(
+                file=rel,
+                line=lineno,
+                rule="BAN_SILENT_4XX",
+                symbol=f"http4xx:{lineno}",
+                message=f"禁止静默吞掉 HTTP 4xx 状态分支（涉及状态码示例: {in_4xx[:4]}）",
+                fix_hint="显式 raise、记录告警日志或返回明确的错误响应，不要静默 pass 或返回空值。",
+            )
+        )
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            _flow4_stmts(node.body, frozenset(), emit)
+    return violations
+
+
+def _check_silent_errors(
+    rel: str,
+    tree: ast.AST,
+    is_test: bool = False,
+) -> list[Violation]:
+    violations: list[Violation] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ExceptHandler) and not _handler_exempt(node):
+            if not _body_has_handling(node.body):
+                violations.append(
+                    Violation(
+                        file=rel,
+                        line=node.lineno,
+                        rule="BAN_SILENT_EXCEPT",
+                        symbol=f"except:{node.lineno}",
+                        message="检测到静默吞错的 except 处理器（无 raise、日志或明确错误响应）",
+                        fix_hint=(
+                            "显式 raise、记录日志或返回明确的错误响应，"
+                            "禁止空 pass 或空值返回。"
+                        ),
+                    )
+                )
+    violations.extend(_check_4xx(rel, tree))
+    return violations
+
+
+def check_baseline_tamper(base_ref: str) -> list[Violation]:
+    if not base_ref or base_ref == "HEAD" or not _ref_exists(base_ref):
+        return []
+    target = _merge_base(base_ref)
+    proc = _git(["show", f"{target}:.arch_lint_baseline.json"])
+    base_raw = proc.stdout if proc and proc.returncode == 0 else ""
+    try:
+        base_items = json.loads(base_raw) if base_raw.strip() else []
+    except json.JSONDecodeError:
+        base_items = []
+    if not isinstance(base_items, list):
+        base_items = []
+    base_fps = {
+        item.get("fingerprint") for item in base_items if isinstance(item, dict)
+    }
+    head_items: Any = []
+    if BASELINE_FILE.exists():
+        try:
+            head_items = json.loads(BASELINE_FILE.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            head_items = []
+    if not isinstance(head_items, list):
+        head_items = []
+    violations: list[Violation] = []
+    for item in head_items:
+        if not isinstance(item, dict):
+            continue
+        fingerprint = item.get("fingerprint")
+        if fingerprint and fingerprint not in base_fps:
+            violations.append(
+                Violation(
+                    file=".arch_lint_baseline.json",
+                    line=1,
+                    rule="BASELINE_NEW_ENTRY",
+                    symbol=str(fingerprint),
+                    message="禁止通过新增 .arch_lint_baseline.json 存量豁免绕过架构门禁",
+                    fix_hint="移除新增基线条目并修复对应违规，不得扩大存量基线。",
+                )
+            )
+    return violations
+
+
 def check_python_file(path: Path) -> list[Violation]:
     rel = path.relative_to(ROOT).as_posix()
     text = path.read_text(encoding="utf-8")
     lines = text.splitlines()
     violations: list[Violation] = []
 
-    if len(lines) > 500:
+    if len(lines) > 400:
         violations.append(
             Violation(
                 file=rel,
-                line=501,
+                line=401,
                 rule="FILE_TOO_LARGE",
                 symbol=rel,
-                message=f"{rel} 共 {len(lines)} 行，超过 500 行硬红线",
-                fix_hint="按业务职责拆分为独立模块文件（建议单文件 <= 400 行）。",
+                message=f"{rel} 共 {len(lines)} 行，超过 400 行硬红线",
+                fix_hint="按业务职责拆分为独立模块文件（单文件 <= 400 行）。",
             )
         )
 
@@ -356,6 +1159,7 @@ def check_python_file(path: Path) -> list[Violation]:
                 )
             )
 
+    violations.extend(_check_silent_errors(rel, tree))
     return violations
 
 
@@ -541,9 +1345,10 @@ def main() -> int:
                 violations.extend(check_python_file(py_file))
 
     violations.extend(check_diff_comments(base_ref))
+    violations.extend(check_baseline_tamper(base_ref))
 
     baseline = load_baseline()
-    changed_files = _git_changed_files()
+    changed_files = _git_changed_files(base_ref)
 
     if args.prune_baseline:
         active_fps = {v.fingerprint() for v in violations}

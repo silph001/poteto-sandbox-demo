@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import random
 import statistics
@@ -14,19 +13,16 @@ import tracemalloc
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urljoin, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.webui.app import create_server  # noqa: E402 ticket:sandbox-init
-
-MINIMAL_PNG_B64 = (
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
-    "+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
-)
 
 
 @contextmanager
@@ -44,20 +40,138 @@ def live_sandbox_server() -> Iterator[str]:
             server.server_close()
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        return None
+
+
+def _exc_text(exc: BaseException) -> str:
+    detail = str(exc).strip()
+    name = type(exc).__name__
+    return f"{name}: {detail}" if detail else name
+
+
+def _safe_text(value: Any, fallback: str) -> str:
+    text = "" if value is None else str(value)
+    return text if text.strip() else fallback
+
+
+def _record_network(
+    status: int,
+    url: str,
+    network_4xx: list[str],
+    network_5xx: list[str],
+) -> None:
+    if status >= 500:
+        network_5xx.append(f"{status} {url}")
+    elif status >= 400:
+        network_4xx.append(f"{status} {url}")
+
+
+def _http_call(
+    url: str,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+    timeout: float = 5.0,
+    max_redirects: int = 5,
+) -> dict[str, Any]:
+    opener = urllib.request.build_opener(_NoRedirect)
+    current_url = url
+    current_method = method
+    current_payload = payload
+    redirect_chain: list[dict[str, Any]] = []
+    statuses: list[int] = []
+    body_text = ""
+    transport_error = ""
+    for index in range(max_redirects + 1):
+        data = (
+            json.dumps(current_payload).encode("utf-8")
+            if current_payload is not None and current_method != "GET"
+            else None
+        )
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        req = urllib.request.Request(
+            current_url, data=data, headers=headers, method=current_method
+        )
+        hop: dict[str, Any] = {"url": current_url}
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                code = int(resp.status)
+                hop["status"] = code
+                body_text = resp.read().decode("utf-8", errors="replace")
+            redirect_chain.append(hop)
+            statuses.append(code)
+            break
+        except urllib.error.HTTPError as err:
+            code = int(err.code)
+            hop["status"] = code
+            location = err.headers.get("Location") if err.headers else None
+            if location:
+                hop["location"] = location
+            try:
+                body_text = err.read().decode("utf-8", errors="replace")
+            except Exception as read_exc:
+                hop["error"] = _exc_text(read_exc)
+            redirect_chain.append(hop)
+            statuses.append(code)
+            if code in (301, 302, 303, 307, 308) and location:
+                if index == max_redirects:
+                    transport_error = "too many redirects"
+                    break
+                current_url = urljoin(current_url, location)
+                if code == 303 or (code in (301, 302) and current_method == "POST"):
+                    current_method = "GET"
+                    current_payload = None
+                continue
+            break
+        except Exception as exc:
+            hop["error"] = _exc_text(exc)
+            redirect_chain.append(hop)
+            transport_error = _exc_text(exc)
+            break
+    parsed_json: Any = None
+    if body_text:
+        try:
+            parsed_json = json.loads(body_text)
+        except (json.JSONDecodeError, ValueError):
+            parsed_json = None
+    first_status = statuses[0] if statuses else None
+    final_status = statuses[-1] if statuses else None
+    return {
+        "ok": not transport_error and final_status is not None,
+        "error": transport_error,
+        "status": final_status,
+        "first_status": first_status,
+        "final_status": final_status,
+        "final_url": current_url,
+        "redirect_chain": redirect_chain,
+        "body": body_text,
+        "json": parsed_json,
+    }
+
+
 def _http_json(
     url: str,
     method: str = "GET",
     payload: dict[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"Content-Type": "application/json"} if data is not None else {}
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as err:
-        body = err.read().decode("utf-8") or "{}"
-        return err.code, json.loads(body)
+    result = _http_call(url, method=method, payload=payload)
+    if not result["ok"]:
+        raise RuntimeError(result["error"] or "HTTP request failed")
+    status = int(result["status"] or 0)
+    data = result["json"]
+    if isinstance(data, dict):
+        return status, data
+    raw = (result["body"] or "").strip()
+    return status, {"error": raw[:300] if raw else "non-json response"}
 
 
 def _try_import_playwright() -> Any:
@@ -69,68 +183,262 @@ def _try_import_playwright() -> Any:
         return None
 
 
-def cmd_smoke(args: argparse.Namespace) -> int:
-    out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    console_errors: list[str] = []
-    network_5xx: list[str] = []
-    used_browser = False
+def _run_http_smoke(
+    base_url: str,
+    errors: list[str],
+    network_4xx: list[str],
+    network_5xx: list[str],
+) -> dict[str, Any]:
+    tasks = _http_call(f"{base_url}/tasks")
+    for hop in tasks["redirect_chain"]:
+        code = hop.get("status")
+        if isinstance(code, int):
+            _record_network(code, str(hop.get("url", "")), network_4xx, network_5xx)
+    if not tasks["ok"]:
+        errors.append(f"GET /tasks 请求失败: {tasks['error']}")
+    elif tasks["final_status"] != 200:
+        errors.append(f"GET /tasks 状态异常: {tasks['final_status']}")
+    elif 'data-testid="task-input"' not in (tasks["body"] or ""):
+        errors.append("GET /tasks 缺少关键交互元素 data-testid=task-input")
 
-    with live_sandbox_server() as base_url:
-        sync_playwright = None if args.no_browser else _try_import_playwright()
-        if sync_playwright is not None:
-            used_browser = True
-            with sync_playwright() as p:
-                browser = p.chromium.launch()
-                context = browser.new_context(viewport={"width": 1280, "height": 720})
-                page = context.new_page()
-                page.on(
-                    "console",
-                    lambda msg: console_errors.append(msg.text)
-                    if msg.type == "error"
-                    else None,
-                )
-                page.on("pageerror", lambda exc: console_errors.append(str(exc)))
-                page.on(
-                    "response",
-                    lambda resp: network_5xx.append(f"{resp.status} {resp.url}")
-                    if resp.status >= 500
-                    else None,
-                )
+    def call_json(
+        label: str,
+        url: str,
+        method: str = "GET",
+        payload: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any]] | None:
+        try:
+            code, body = _http_json(url, method, payload)
+        except Exception as exc:
+            errors.append(f"{label} 请求异常: {_exc_text(exc)}")
+            return None
+        _record_network(code, url, network_4xx, network_5xx)
+        return code, body
 
-                page.goto(f"{base_url}/tasks", wait_until="networkidle")
-                page.screenshot(path=str(out_dir / "tasks_before.png"))
-
-                page.fill('[data-testid="task-input"]', "自动实机冒烟任务")
-                page.click('[data-testid="add-task-btn"]')
-                page.wait_for_selector('[data-testid="toggle-btn"]')
-                page.click('[data-testid="toggle-btn"]')
-                page.reload(wait_until="networkidle")
-
-                content = page.text_content('[data-testid="task-list"]') or ""
-                if "自动实机冒烟任务" not in content:
-                    console_errors.append("刷新后任务未持久化")
-
-                page.screenshot(path=str(out_dir / "tasks_after.png"))
-                context.close()
-                browser.close()
+    health = call_json("healthz", f"{base_url}/healthz")
+    if health is not None:
+        code, body = health
+        if code != 200 or body.get("status") != "ok":
+            errors.append(f"healthz 失败: {code} {body}")
+    created = call_json(
+        "创建任务", f"{base_url}/api/tasks", "POST", {"title": "HTTP冒烟任务"}
+    )
+    created_id: Any = None
+    if created is not None:
+        code, body = created
+        if code != 201:
+            errors.append(f"创建任务失败: {code}")
         else:
-            status, health = _http_json(f"{base_url}/healthz")
-            if status != 200 or health.get("status") != "ok":
-                console_errors.append("healthz 失败")
-            code, created = _http_json(
-                f"{base_url}/api/tasks", "POST", {"title": "HTTP冒烟任务"}
-            )
-            if code != 201:
-                console_errors.append(f"创建任务失败: {code}")
-            else:
-                t_code, toggled = _http_json(
-                    f"{base_url}/api/tasks/{created['id']}/toggle", "POST"
+            created_id = body.get("id")
+            if created_id is None:
+                errors.append("创建任务响应缺少 id")
+    if created_id is not None:
+        toggled = call_json(
+            "切换任务", f"{base_url}/api/tasks/{created_id}/toggle", "POST"
+        )
+        if toggled is not None:
+            code, body = toggled
+            if code != 200 or body.get("status") != "done":
+                errors.append(f"切换任务状态失败: {code} {body}")
+        listed = call_json("查询任务", f"{base_url}/api/tasks?page=1&page_size=50")
+        if listed is not None:
+            code, body = listed
+            items = body.get("items")
+            found = None
+            if isinstance(items, list):
+                found = next(
+                    (
+                        item
+                        for item in items
+                        if isinstance(item, dict) and item.get("id") == created_id
+                    ),
+                    None,
                 )
-                if t_code != 200 or toggled.get("status") != "done":
-                    console_errors.append("切换任务状态失败")
-            (out_dir / "tasks_after.png").write_bytes(base64.b64decode(MINIMAL_PNG_B64))
+            if code != 200 or found is None or found.get("status") != "done":
+                errors.append("刷新后任务状态未保持为已完成")
+    return {
+        "url": f"{base_url}/tasks",
+        "http_status": tasks["first_status"],
+        "final_http_status": tasks["final_status"],
+        "redirect_chain": tasks["redirect_chain"],
+    }
 
+
+def cmd_smoke(args: argparse.Namespace) -> int:
+    started = time.perf_counter()
+    out_dir = Path(getattr(args, "out", "artifacts/verify"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shard = str(getattr(args, "shard", "1/1"))
+    console_errors: list[str] = []
+    network_4xx: list[str] = []
+    network_5xx: list[str] = []
+    errors: list[str] = []
+    artifacts: dict[str, str] = {}
+    for stale_name in ("tasks_before.png", "tasks_after.png"):
+        stale = out_dir / stale_name
+        if stale.exists():
+            try:
+                stale.unlink()
+            except OSError as exc:
+                errors.append(f"清理旧截图失败: {_exc_text(exc)}")
+    mode = "http-fallback"
+    engine = "http"
+    fallback_reason: str | None = None
+    used_browser = False
+    url = ""
+    http_status: int | None = None
+    final_http_status: int | None = None
+    redirect_chain: list[dict[str, Any]] = []
+    try:
+        with live_sandbox_server() as base_url:
+            sync_playwright = None
+            if not getattr(args, "no_browser", False):
+                sync_playwright = _try_import_playwright()
+            if sync_playwright is None:
+                fallback_reason = (
+                    "no_browser 参数指定"
+                    if getattr(args, "no_browser", False)
+                    else "Playwright 导入不可用"
+                )
+            else:
+                browser_ready = False
+                try:
+                    with sync_playwright() as playwright:
+                        browser = playwright.chromium.launch()
+                        mode = "playwright-chromium"
+                        engine = "playwright-chromium"
+                        context = browser.new_context(
+                            viewport={"width": 1280, "height": 720}
+                        )
+                        try:
+                            page = context.new_page()
+                            page.on(
+                                "console",
+                                lambda msg: console_errors.append(
+                                    _safe_text(msg.text, "console error(empty)")
+                                )
+                                if msg.type == "error"
+                                else None,
+                            )
+                            page.on(
+                                "pageerror",
+                                lambda exc: console_errors.append(
+                                    _safe_text(exc, "pageerror(empty)")
+                                ),
+                            )
+                            page.on(
+                                "response",
+                                lambda resp: _record_network(
+                                    int(resp.status),
+                                    str(resp.url),
+                                    network_4xx,
+                                    network_5xx,
+                                ),
+                            )
+                            browser_ready = True
+                            used_browser = True
+                            title = "自动实机冒烟任务"
+                            url = f"{base_url}/tasks"
+                            resp = page.goto(url, wait_until="networkidle")
+                            if resp is None:
+                                errors.append("GET /tasks 无响应")
+                            else:
+                                http_status = int(resp.status)
+                                final_http_status = http_status
+                                if resp.status != 200:
+                                    errors.append(f"GET /tasks 状态异常: {resp.status}")
+                            try:
+                                before_path = out_dir / "tasks_before.png"
+                                page.screenshot(path=str(before_path))
+                                artifacts["screenshot_before"] = str(before_path)
+                            except Exception as exc:
+                                errors.append(f"before 截图失败: {_exc_text(exc)}")
+                            page.fill('[data-testid="task-input"]', title)
+                            page.click('[data-testid="add-task-btn"]')
+                            page.wait_for_selector(
+                                '[data-testid="toggle-btn"]', timeout=10000
+                            )
+                            with page.expect_response(
+                                lambda response: "/toggle" in response.url
+                                and response.request.method == "POST",
+                                timeout=15000,
+                            ) as toggle_info:
+                                page.click('[data-testid="toggle-btn"]')
+                            toggle_resp = toggle_info.value
+                            if toggle_resp.status != 200:
+                                errors.append(
+                                    f"切换任务状态失败: HTTP {toggle_resp.status}"
+                                )
+                            else:
+                                page.wait_for_function(
+                                    "(title) => {"
+                                    " const rows = Array.from("
+                                    "document.querySelectorAll('#task-list li'));"
+                                    " const row = rows.find((li) =>"
+                                    " (li.textContent || '').includes(title));"
+                                    " const btn = row ? row.querySelector("
+                                    "'[data-testid=\"toggle-btn\"]') : null;"
+                                    " return !!(btn &&"
+                                    " (btn.textContent || '').trim() === '标为待办');"
+                                    " }",
+                                    arg=title,
+                                    timeout=10000,
+                                )
+                            page.reload(wait_until="networkidle")
+                            state = page.evaluate(
+                                "(title) => {"
+                                " const rows = Array.from("
+                                "document.querySelectorAll('#task-list li'));"
+                                " const row = rows.find((li) =>"
+                                " (li.textContent || '').includes(title));"
+                                " const btn = row ? row.querySelector("
+                                "'[data-testid=\"toggle-btn\"]') : null;"
+                                " return {"
+                                " present: !!row,"
+                                " done: !!(btn &&"
+                                " (btn.textContent || '').trim() === '标为待办')"
+                                " }; }",
+                                title,
+                            )
+                            if not state.get("present"):
+                                errors.append("刷新后任务未持久化")
+                            elif not state.get("done"):
+                                errors.append("刷新后任务状态未保持为已完成")
+                            try:
+                                after_path = out_dir / "tasks_after.png"
+                                page.screenshot(path=str(after_path))
+                                artifacts["screenshot_after"] = str(after_path)
+                            except Exception as exc:
+                                errors.append(f"after 截图失败: {_exc_text(exc)}")
+                        finally:
+                            try:
+                                context.close()
+                            finally:
+                                browser.close()
+                except Exception as exc:
+                    if browser_ready and used_browser:
+                        errors.append(f"Playwright 冒烟异常: {_exc_text(exc)}")
+                    else:
+                        fallback_reason = _exc_text(exc)
+                        mode = "http-fallback"
+                        engine = "http"
+                        used_browser = False
+                        http_status = None
+                        final_http_status = None
+            if not used_browser:
+                meta = _run_http_smoke(base_url, errors, network_4xx, network_5xx)
+                url = meta["url"]
+                http_status = meta["http_status"]
+                final_http_status = meta["final_http_status"]
+                redirect_chain = meta["redirect_chain"]
+    except Exception as exc:
+        errors.append(f"沙箱服务异常: {_exc_text(exc)}")
+    all_errors = list(errors)
+    for item in console_errors + network_5xx:
+        if item not in all_errors:
+            all_errors.append(item)
+    passed = not all_errors and not console_errors and not network_5xx
+    status = "PASS" if passed else "FAIL"
     statechart = """stateDiagram-v2
     [*] --> TasksPage: GET /tasks
     TasksPage --> TaskCreated: POST /api/tasks (201)
@@ -138,48 +446,145 @@ def cmd_smoke(args: argparse.Namespace) -> int:
     TaskDone --> ReloadVerified: reload & persist
     ReloadVerified --> [*]
 """
-    (out_dir / "statechart.mmd").write_text(statechart, encoding="utf-8")
-
-    passed = (len(console_errors) == 0) and (len(network_5xx) == 0)
+    statechart_path = out_dir / "statechart.mmd"
+    statechart_path.write_text(statechart, encoding="utf-8")
+    artifacts["statechart"] = str(statechart_path)
     summary = (
-        f"Smoke Shard: {args.shard}\n"
+        f"Smoke Shard: {shard}\n"
         f"Mode: {'Playwright Chromium' if used_browser else 'HTTP Fallback'}\n"
-        f"Status: {'PASS' if passed else 'FAIL'}\n"
+        f"Status: {status}\n"
         f"Console Errors: {len(console_errors)}\n"
+        f"Network 4xx: {len(network_4xx)}\n"
         f"Network 5xx: {len(network_5xx)}\n"
     )
-    if console_errors:
-        summary += "Errors: " + "; ".join(console_errors) + "\n"
-    (out_dir / "smoke_summary.md").write_text(summary, encoding="utf-8")
-    print(summary)
+    if all_errors:
+        summary += "Errors: " + "; ".join(all_errors) + "\n"
+    summary_path = out_dir / "smoke_summary.md"
+    summary_path.write_text(summary, encoding="utf-8")
+    artifacts["summary"] = str(summary_path)
+    report_path = out_dir / "smoke_report.json"
+    artifacts["report"] = str(report_path)
+    report = {
+        "schema_version": "1.0",
+        "command": "smoke",
+        "shard": shard,
+        "target": "/tasks",
+        "route": "/tasks",
+        "url": url or None,
+        "mode": mode,
+        "engine": engine,
+        "status": status,
+        "passed": passed,
+        "console_errors": console_errors,
+        "network_4xx": network_4xx,
+        "network_5xx": network_5xx,
+        "errors": all_errors,
+        "evidence": {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+            "mode": mode,
+            "engine": engine,
+            "console_error_count": len(console_errors),
+            "network_4xx_count": len(network_4xx),
+            "network_5xx_count": len(network_5xx),
+            "http_status": http_status,
+            "final_http_status": final_http_status,
+            "redirect_chain": redirect_chain,
+            "fallback_reason": fallback_reason,
+            "artifacts": artifacts,
+        },
+    }
+    report_path.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        print(summary)
     return 0 if passed else 1
 
 
 def cmd_check_route(args: argparse.Namespace) -> int:
+    started = time.perf_counter()
     route = args.route if args.route.startswith("/") else "/" + args.route
     errors: list[str] = []
-    with live_sandbox_server() as base_url:
-        if route == "/healthz":
-            code, body = _http_json(f"{base_url}/healthz")
-            if code != 200 or body.get("status") != "ok":
-                errors.append(f"healthz 异常: {code} {body}")
-        else:
-            try:
-                with urllib.request.urlopen(f"{base_url}{route}", timeout=5) as resp:
-                    if resp.status != 200:
-                        errors.append(f"HTTP 状态非 200: {resp.status}")
-                    html = resp.read().decode("utf-8")
-                    if route == "/tasks" and 'data-testid="task-input"' not in html:
+    console_errors: list[str] = []
+    network_4xx: list[str] = []
+    network_5xx: list[str] = []
+    evidence_extra: dict[str, Any] = {
+        "http_status": None,
+        "final_http_status": None,
+        "redirect_chain": [],
+        "final_url": route,
+    }
+    try:
+        with live_sandbox_server() as base_url:
+            url = f"{base_url}{route}"
+            fetch = _http_call(url)
+            for hop in fetch["redirect_chain"]:
+                code = hop.get("status")
+                if isinstance(code, int):
+                    _record_network(
+                        code, str(hop.get("url", url)), network_4xx, network_5xx
+                    )
+            evidence_extra.update(
+                {
+                    "http_status": fetch["first_status"],
+                    "final_http_status": fetch["final_status"],
+                    "redirect_chain": fetch["redirect_chain"],
+                    "final_url": fetch["final_url"],
+                }
+            )
+            if not fetch["ok"]:
+                errors.append(f"请求失败: {fetch['error']}")
+            elif fetch["final_status"] != 200:
+                errors.append(f"HTTP 状态非 200: {fetch['final_status']}")
+            else:
+                final_path = urlparse(fetch["final_url"]).path or "/"
+                if final_path == "/healthz":
+                    body = fetch["json"]
+                    if not isinstance(body, dict):
+                        errors.append("healthz 响应不是合法 JSON 对象")
+                    elif body.get("status") != "ok":
+                        errors.append(f"healthz 状态异常: {body.get('status')!r}")
+                elif final_path == "/tasks":
+                    if 'data-testid="task-input"' not in (fetch["body"] or ""):
                         errors.append("缺少关键交互元素 data-testid=task-input")
-            except Exception as exc:
-                errors.append(str(exc))
-
-    result = {"route": route, "passed": len(errors) == 0, "errors": errors}
+    except Exception as exc:
+        errors.append(f"服务或请求异常: {_exc_text(exc)}")
+    passed = len(errors) == 0 and len(network_4xx) == 0 and len(network_5xx) == 0
+    status = "PASS" if passed else "FAIL"
+    report = {
+        "schema_version": "1.0",
+        "command": "check-route",
+        "target": route,
+        "route": route,
+        "mode": "http",
+        "status": status,
+        "passed": passed,
+        "console_errors": console_errors,
+        "network_4xx": network_4xx,
+        "network_5xx": network_5xx,
+        "errors": errors,
+        "evidence": {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+            "mode": "http",
+            "console_error_count": len(console_errors),
+            "network_4xx_count": len(network_4xx),
+            "network_5xx_count": len(network_5xx),
+            "http_status": evidence_extra["http_status"],
+            "final_http_status": evidence_extra["final_http_status"],
+            "redirect_chain": evidence_extra["redirect_chain"],
+            "final_url": evidence_extra["final_url"],
+            "artifacts": {},
+        },
+    }
     if args.json:
-        print(json.dumps(result, ensure_ascii=False))
+        print(json.dumps(report, ensure_ascii=False))
     else:
-        print(f"Route {route}: {'PASS' if result['passed'] else 'FAIL'} {errors}")
-    return 0 if result["passed"] else 1
+        print(f"Route {route}: {'PASS' if passed else 'FAIL'} {errors}")
+    return 0 if passed else 1
 
 
 def cmd_profile(args: argparse.Namespace) -> int:
@@ -358,6 +763,7 @@ def main() -> int:
     p_smoke.add_argument("--shard", default="1/1")
     p_smoke.add_argument("--out", default="artifacts/verify")
     p_smoke.add_argument("--no-browser", action="store_true")
+    p_smoke.add_argument("--json", action="store_true")
     p_smoke.set_defaults(func=cmd_smoke)
 
     p_route = sub.add_parser("check-route")

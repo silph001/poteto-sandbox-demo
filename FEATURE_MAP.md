@@ -13,6 +13,7 @@
   - 新增或切换任务状态后刷新页面，状态不丢失且不回滚
   - 空标题提交必须返回 `400` 且页面展示清晰错误提示
 - **快速验证命令**：`uv run python scripts/verify_cli.py check-route /tasks --json`
+- **标准 JSON 证据**：`uv run python scripts/verify_cli.py smoke --shard 1/1 --out artifacts/verify --json` 输出统一标准 JSON（含 `status`、`passed`、`console_errors`、`network_4xx`、`network_5xx`、`errors` 与 `evidence` 证据字段），失败时也写出 `smoke_report.json` 与 `smoke_summary.md`
 - **性能与内存基线**：单次页面加载 P95 < 300ms；5 轮连续操作净 JS Heap 增长 <= 15MB
 
 ## 2. 健康检查接口 (`/healthz`)
@@ -21,3 +22,4 @@
   - HTTP 状态码恒为 `200`
   - 返回 JSON 包含 `{"status": "ok"}`
 - **快速验证命令**：`uv run python scripts/verify_cli.py check-route /healthz --json`
+- **标准 JSON 证据**：`check-route --json` 输出统一标准 JSON，含 `console_errors`、`network_4xx`、`network_5xx`、`errors` 与 `evidence`（`http_status` 记录首跳状态码、`final_http_status` 记录最终状态码、`redirect_chain` 记录完整重定向链与 `artifacts`）

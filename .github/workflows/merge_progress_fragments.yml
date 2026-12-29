@@ -1,0 +1,44 @@
+name: Merge Progress Fragments
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "progress.d/*.md"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: merge-progress-fragments-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  merge-fragments:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Merge progress.d fragments into PROGRESS.md
+        run: python3 scripts/progress_fragments.py
+
+      - name: Commit merged PROGRESS.md
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add PROGRESS.md progress.d/
+          git commit -m "chore(progress): auto-merge progress.d fragments [skip ci]"
+          git push origin main

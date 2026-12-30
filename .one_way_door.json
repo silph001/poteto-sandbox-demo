@@ -10,6 +10,38 @@
     "infra/**",
     "*.sql"
   ],
+  "tier1_irreversible_paths": [
+    ".github/workflows/**",
+    ".one_way_door.json",
+    "scripts/one_way_door_guard.py",
+    "config/governance.lock.json",
+    "auth.py",
+    "auth/**",
+    "**/auth/**",
+    "**/auth.py",
+    "**/secrets/**",
+    "**/secret/**",
+    "*secret*",
+    "**/*secret*",
+    "*credential*",
+    "**/*credential*",
+    "**/keys/**",
+    "**/id_rsa*",
+    "**/id_ed25519*",
+    "*.pem",
+    "**/*.pem",
+    "*.key",
+    "**/*.key",
+    ".env*",
+    "**/.env*",
+    "migrations/**",
+    "**/migrations/**",
+    "*.sql",
+    "**/*.sql",
+    "infra/**",
+    "**/billing/**",
+    "**/payment/**"
+  ],
   "perf_hotpaths": [
     "src/core/**"
   ]

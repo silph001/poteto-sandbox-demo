@@ -76,10 +76,29 @@ def test_400_line_limit_blocks_and_allows(tmp_path: Path) -> None:
     (repo / "src" / "big.py").write_text(_lines(401), encoding="utf-8")
     blocked = _run_lint(repo, "--base", "main")
     assert blocked.returncode != 0
-    assert "FILE_TOO_LARGE" in blocked.stdout
+    assert "src/big.py:401 [FILE_TOO_LARGE]" in blocked.stdout
+    assert "整改指引:" in blocked.stdout
+    assert "src/big.py" in blocked.stdout
+    assert "1" in blocked.stdout
     (repo / "src" / "big.py").write_text(_lines(400), encoding="utf-8")
     allowed = _run_lint(repo, "--base", "main")
     assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+
+
+def test_size_limit_exempts_tests_and_generated_files(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    (repo / "tests" / "test_huge.py").write_text(_lines(450), encoding="utf-8")
+    (repo / "src" / "schema_pb2.py").write_text(_lines(450), encoding="utf-8")
+    gen_dir = repo / "src" / "generated"
+    gen_dir.mkdir()
+    (gen_dir / "client.py").write_text(_lines(450), encoding="utf-8")
+    proc = _run_lint(repo, "--base", "main")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_arch_lint_itself_within_400_lines() -> None:
+    line_count = len(ARCH_LINT.read_text(encoding="utf-8").splitlines())
+    assert line_count <= 400, f"scripts/arch_lint.py has {line_count} lines (>400)"
 
 
 def test_committed_growth_of_baseline_file_is_blocked(tmp_path: Path) -> None:
@@ -136,7 +155,9 @@ def test_new_baseline_entry_is_blocked(tmp_path: Path) -> None:
     _git(repo, "commit", "-m", "add baseline entry")
     proc = _run_lint(repo, "--base", "main")
     assert proc.returncode != 0
-    assert "BASELINE_NEW_ENTRY" in proc.stdout
+    assert ".arch_lint_baseline.json:1 [BASELINE_NEW_ENTRY]" in proc.stdout
+    assert "整改指引:" in proc.stdout
+    assert fingerprint in proc.stdout
 
 
 def test_cli_reports_silent_except_with_fix_hint(tmp_path: Path) -> None:
@@ -147,8 +168,9 @@ def test_cli_reports_silent_except_with_fix_hint(tmp_path: Path) -> None:
     )
     proc = _run_lint(repo, "--base", "main")
     assert proc.returncode != 0
-    assert "BAN_SILENT_EXCEPT" in proc.stdout
-    assert "整改指引" in proc.stdout
+    assert "src/app.py:4 [BAN_SILENT_EXCEPT]" in proc.stdout
+    assert "整改指引:" in proc.stdout
+    assert "raise" in proc.stdout
 
 
 def test_cli_reports_silent_4xx(tmp_path: Path) -> None:
@@ -159,4 +181,6 @@ def test_cli_reports_silent_4xx(tmp_path: Path) -> None:
     )
     proc = _run_lint(repo, "--base", "main")
     assert proc.returncode != 0
-    assert "BAN_SILENT_4XX" in proc.stdout
+    assert "src/app.py:2 [BAN_SILENT_4XX]" in proc.stdout
+    assert "整改指引:" in proc.stdout
+    assert "raise_for_status" in proc.stdout

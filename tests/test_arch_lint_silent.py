@@ -302,10 +302,26 @@ def test_problematic_adversarial_constructs() -> None:
 
 
 def test_fix_hint_present_in_violations() -> None:
-    violations = arch_lint._check_silent_errors(
+    exc_violations = arch_lint._check_silent_errors(
         "src/app.py",
         ast.parse("def f():\n    try:\n        return 1\n    except Exception:\n        pass\n"),
     )
-    assert violations
-    assert all(item.fix_hint for item in violations)
-    assert all(item.rule for item in violations)
+    exc_items = [item for item in exc_violations if item.rule == "BAN_SILENT_EXCEPT"]
+    assert exc_items
+    exc_item = exc_items[0]
+    assert exc_item.file == "src/app.py"
+    assert exc_item.line == 4
+    assert "4" in exc_item.fix_hint
+    assert "raise" in exc_item.fix_hint
+
+    http_violations = arch_lint._check_silent_errors(
+        "src/app.py",
+        ast.parse("def f(resp):\n    if resp.status_code == 404:\n        pass\n"),
+    )
+    assert http_violations
+    http_item = http_violations[0]
+    assert http_item.file == "src/app.py"
+    assert http_item.line == 2
+    assert http_item.rule == "BAN_SILENT_4XX"
+    assert "2" in http_item.fix_hint
+    assert "raise_for_status" in http_item.fix_hint

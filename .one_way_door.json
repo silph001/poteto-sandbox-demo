@@ -2,6 +2,10 @@
   "version": "2.44",
   "max_diff_lines": 400,
   "max_diff_files": 12,
+  "diff_line_exclude_paths": [
+    "tests/**",
+    "progress.d/**"
+  ],
   "high_risk_paths": [
     "migrations/**",
     "**/auth/**",

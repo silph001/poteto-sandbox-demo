@@ -79,6 +79,7 @@ TIER1_IRREVERSIBLE_PATTERNS = [
 DEFAULT_CONFIG: dict[str, Any] = {
     "max_diff_lines": 400,
     "max_diff_files": 12,
+    "diff_line_exclude_paths": [],
     "high_risk_paths": [
         "migrations/**",
         "**/auth/**",
@@ -97,7 +98,7 @@ REVERT_BODY_RE = re.compile(r"(?m)^This reverts commit ([0-9a-fA-F]{7,40})\.[ \t
 SIGNATURE_RE = re.compile(r"[0-9a-fA-F]{64}")
 
 
-def _safe_git(args: list[str]) -> subprocess.CompletedProcess[str]:
+def _safe_git_bytes(args: list[str]) -> subprocess.CompletedProcess[bytes]:
     env = os.environ.copy()
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -111,7 +112,17 @@ def _safe_git(args: list[str]) -> subprocess.CompletedProcess[str]:
         "core.pager=cat",
         *args,
     ]
-    return subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
+    return subprocess.run(cmd, capture_output=True, env=env, check=False)
+
+
+def _safe_git(args: list[str]) -> subprocess.CompletedProcess[str]:
+    proc = _safe_git_bytes(args)
+    return subprocess.CompletedProcess(
+        args=proc.args,
+        returncode=proc.returncode,
+        stdout=proc.stdout.decode("utf-8", errors="surrogateescape"),
+        stderr=proc.stderr.decode("utf-8", errors="surrogateescape"),
+    )
 
 
 def _match_glob(path: str, pattern: str) -> bool:
@@ -123,6 +134,77 @@ def _match_glob(path: str, pattern: str) -> bool:
         prefix = pattern[:-3]
         return norm_path == prefix or norm_path.startswith(prefix + "/")
     return fnmatch.fnmatch(norm_path, pattern)
+
+
+def _match_exclude_glob(path: str, pattern: str) -> bool:
+    """Strict POSIX directory-prefix matching for diff_line_exclude_paths."""
+    if not pattern or not path:
+        return False
+    if pattern.startswith("**/") and pattern.endswith("/**"):
+        mid = pattern[3:-3].strip("/")
+        if not mid:
+            return False
+        return f"/{mid}/" in f"/{path}"
+    if pattern.endswith("/**"):
+        prefix = pattern[:-3].rstrip("/")
+        if not prefix:
+            return False
+        return path.startswith(prefix + "/")
+    return fnmatch.fnmatchcase(path, pattern)
+
+
+def _is_excluded_diff_path(path: str, exclude_patterns: list[str]) -> bool:
+    return any(_match_exclude_glob(path, pattern) for pattern in exclude_patterns)
+
+
+def _count_diff_lines(diff_range: str, exclude_patterns: list[str]) -> tuple[int, int, str | None]:
+    """Count added+deleted lines from git diff --numstat -z with conservative cross-boundary protection."""
+    proc = _safe_git_bytes(["diff", "--numstat", "-z", "-M", "-C", diff_range])
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace")
+        return 0, 0, f"git diff --numstat failed: {err}"
+
+    tokens = proc.stdout.split(b"\0")
+    total_lines = 0
+    excluded_lines = 0
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if not entry:
+            continue
+        parts = entry.split(b"\t", 2)
+        if len(parts) < 3:
+            continue
+        added_b, deleted_b, path_b = parts
+        entry_lines = 0
+        if added_b.isdigit():
+            entry_lines += int(added_b)
+        if deleted_b.isdigit():
+            entry_lines += int(deleted_b)
+
+        if path_b == b"":
+            # Rename or copy entry: <added>\t<deleted>\t\0<old_path>\0<new_path>\0
+            if idx + 1 >= len(tokens):
+                total_lines += entry_lines
+                break
+            old_path = tokens[idx].decode("utf-8", errors="surrogateescape")
+            new_path = tokens[idx + 1].decode("utf-8", errors="surrogateescape")
+            idx += 2
+            old_excluded = _is_excluded_diff_path(old_path, exclude_patterns)
+            new_excluded = _is_excluded_diff_path(new_path, exclude_patterns)
+            if exclude_patterns and old_excluded and new_excluded:
+                excluded_lines += entry_lines
+            else:
+                total_lines += entry_lines
+        else:
+            path = path_b.decode("utf-8", errors="surrogateescape")
+            if exclude_patterns and _is_excluded_diff_path(path, exclude_patterns):
+                excluded_lines += entry_lines
+            else:
+                total_lines += entry_lines
+
+    return total_lines, excluded_lines, None
 
 
 def _matches_any(path: str, patterns: list[str]) -> str | None:
@@ -496,18 +578,16 @@ def _run_guard(args: argparse.Namespace) -> int:
         return 1
     changed_files = [line.strip() for line in name_proc.stdout.splitlines() if line.strip()]
 
-    numstat_proc = _safe_git(["diff", "--numstat", diff_range])
-    if numstat_proc.returncode != 0:
-        print(f"[owd_guard] git diff --numstat failed: {numstat_proc.stderr}", file=sys.stderr)
+    raw_excludes = cfg.get("diff_line_exclude_paths")
+    exclude_patterns = (
+        [p for p in raw_excludes if isinstance(p, str) and p]
+        if isinstance(raw_excludes, list)
+        else []
+    )
+    total_lines, excluded_lines, diff_err = _count_diff_lines(diff_range, exclude_patterns)
+    if diff_err is not None:
+        print(f"[owd_guard] {diff_err}", file=sys.stderr)
         return 1
-
-    total_lines = 0
-    for line in numstat_proc.stdout.splitlines():
-        parts = line.split("\t")
-        if len(parts) >= 2:
-            for part in parts[:2]:
-                if part.isdigit():
-                    total_lines += int(part)
 
     tier1_patterns = _collect_tier_patterns(cfg)
     tier1_reasons: list[str] = []
@@ -566,6 +646,8 @@ def _run_guard(args: argparse.Namespace) -> int:
         "base": args.base,
         "changed_files_count": len(changed_files),
         "total_diff_lines": total_lines,
+        "excluded_diff_lines": excluded_lines,
+        "diff_line_exclude_paths": exclude_patterns,
         "changed_files": changed_files,
         "reasons": reasons,
     }

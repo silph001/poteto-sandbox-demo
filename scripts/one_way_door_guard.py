@@ -158,7 +158,7 @@ def _is_excluded_diff_path(path: str, exclude_patterns: list[str]) -> bool:
 
 
 def _count_diff_lines(diff_range: str, exclude_patterns: list[str]) -> tuple[int, int, str | None]:
-    """Count added+deleted lines from git diff --numstat -z with conservative cross-boundary protection."""
+    """Count added+deleted lines from git diff --numstat -z with cross-boundary protection."""
     proc = _safe_git_bytes(["diff", "--numstat", "-z", "-M", "-C", diff_range])
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace")

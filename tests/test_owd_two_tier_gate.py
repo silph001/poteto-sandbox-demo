@@ -329,3 +329,40 @@ def test_tier1_revert_stays_hard_blocked(tmp_path: Path) -> None:
     assert proc.returncode == 2, proc.stdout + proc.stderr
     assert report["tier"] == "TIER1_IRREVERSIBLE"
     assert report["is_clean_revert"] is False
+
+
+def test_diff_line_exclude_paths_excludes_tests_only(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    _git(repo, "checkout", "-b", "feature/tests-only")
+    content = "".join(f"assert {idx} == {idx}\n" for idx in range(450))
+    _commit_file(repo, "tests/test_large.py", content, "test: large test suite")
+    proc, report = _run_guard(repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert report["tier"] == "TWO_WAY"
+    assert report["total_diff_lines"] == 0
+    assert report["excluded_diff_lines"] == 450
+
+
+def test_diff_line_exclude_paths_does_not_match_root_file_with_prefix_name(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    _git(repo, "checkout", "-b", "feature/root-tests-file")
+    content = "".join(f"line_{idx} = {idx}\n" for idx in range(420))
+    _commit_file(repo, "tests", content, "feat: root file named tests")
+    proc, report = _run_guard(repo)
+    assert proc.returncode == 3, proc.stdout + proc.stderr
+    assert report["tier"] == "TIER2_REVERSIBLE"
+    assert report["total_diff_lines"] == 420
+    assert report["excluded_diff_lines"] == 0
+
+
+def test_diff_line_exclude_paths_conservative_on_cross_boundary_rename(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    content = "".join(f"value_{idx} = {idx}\n" for idx in range(420))
+    _commit_file(repo, "src/moved.py", content, "init large src file")
+    _git(repo, "checkout", "-b", "feature/move-to-tests")
+    (repo / "tests").mkdir(exist_ok=True)
+    _git(repo, "mv", "src/moved.py", "tests/moved.py")
+    _git(repo, "commit", "-m", "refactor: move src file into tests")
+    proc, report = _run_guard(repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert report["total_diff_lines"] == 0

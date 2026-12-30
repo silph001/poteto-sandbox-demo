@@ -71,7 +71,9 @@ def test_blocks_plain_standalone_comment(tmp_path: Path) -> None:
     proc = _run_lint(repo, "--base", "main")
 
     assert proc.returncode != 0
-    assert "BAN_NEW_COMMENT" in proc.stdout
+    assert "src/app.py:2 [BAN_NEW_COMMENT]" in proc.stdout
+    assert "整改指引:" in proc.stdout
+    assert "2" in proc.stdout
 
 
 def test_blocks_plain_trailing_comment(tmp_path: Path) -> None:
@@ -81,7 +83,8 @@ def test_blocks_plain_trailing_comment(tmp_path: Path) -> None:
     proc = _run_lint(repo, "--base", "main")
 
     assert proc.returncode != 0
-    assert "BAN_NEW_COMMENT" in proc.stdout
+    assert "src/app.py:1 [BAN_NEW_COMMENT]" in proc.stdout
+    assert "整改指引:" in proc.stdout
 
 
 def test_allows_hash_inside_string_literals(tmp_path: Path) -> None:
@@ -115,7 +118,8 @@ def test_blocks_floating_string_comment(tmp_path: Path) -> None:
     proc = _run_lint(repo, "--base", "main")
 
     assert proc.returncode != 0
-    assert "BAN_FLOATING_STRING_COMMENT" in proc.stdout
+    assert "src/app.py:2 [BAN_FLOATING_STRING_COMMENT]" in proc.stdout
+    assert "整改指引:" in proc.stdout
 
 
 def test_blocks_long_docstring(tmp_path: Path) -> None:
@@ -125,7 +129,8 @@ def test_blocks_long_docstring(tmp_path: Path) -> None:
     proc = _run_lint(repo, "--base", "main")
 
     assert proc.returncode != 0
-    assert "DOCSTRING_TOO_LONG" in proc.stdout
+    assert "src/app.py:1 [DOCSTRING_TOO_LONG]" in proc.stdout
+    assert "整改指引:" in proc.stdout
 
 
 def test_allows_html_template_assignment(tmp_path: Path) -> None:
@@ -164,4 +169,40 @@ def test_blocks_violation_in_untracked_new_file(tmp_path: Path) -> None:
     proc = _run_lint(repo, "--base", "main")
 
     assert proc.returncode != 0
-    assert "BAN_NEW_COMMENT" in proc.stdout
+    assert "tests/test_new_feature.py:1 [BAN_NEW_COMMENT]" in proc.stdout
+    assert "整改指引:" in proc.stdout
+
+
+def test_blocks_chat_history_comment_including_why(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    _write_src(repo, "value = 1\n# WHY: 按用户要求改成这样\nvalue = 2\n")
+
+    proc = _run_lint(repo, "--base", "main")
+
+    assert proc.returncode != 0
+    assert "src/app.py:2 [BAN_NEW_COMMENT]" in proc.stdout
+    assert "整改指引:" in proc.stdout
+
+
+def test_blocks_long_why_block(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    _write_src(repo, "# WHY: 原因1\n# WHY: 原因2\n# WHY: 原因3\nvalue = 1\n")
+
+    proc = _run_lint(repo, "--base", "main")
+
+    assert proc.returncode != 0
+    assert "src/app.py:1 [BAN_NEW_COMMENT]" in proc.stdout
+    assert "1-3" in proc.stdout
+    assert "整改指引:" in proc.stdout
+
+
+def test_blocks_unticketed_ignore_directive(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    _write_src(repo, "value = 1  # noqa: E501\n")
+
+    proc = _run_lint(repo, "--base", "main")
+
+    assert proc.returncode != 0
+    assert "src/app.py:1 [BAN_UNTICKETED_IGNORE]" in proc.stdout
+    assert "ticket:123" in proc.stdout
+    assert "整改指引:" in proc.stdout

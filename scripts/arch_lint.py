@@ -6,1384 +6,395 @@ import ast
 import hashlib
 import io
 import json
+import operator
 import os
 import re
 import subprocess
 import sys
 import tokenize
-from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
-ROOT = Path(__file__).resolve().parent.parent
-BASELINE_FILE = ROOT / ".arch_lint_baseline.json"
-DIRECTIVE_RE = re.compile(r"(noqa|type:\s*ignore)", re.IGNORECASE)
-TICKET_RE = re.compile(r"(ticket:\s*\S+|#\d+)", re.IGNORECASE)
-WHY_RE = re.compile(r"^#\s*why:", re.IGNORECASE)
-ENCODING_RE = re.compile(r"^#.*?coding[:=][ \t]*[-_.a-zA-Z0-9]+", re.IGNORECASE)
-MAX_DOCSTRING_LINES = 2
-MAX_DOCSTRING_CHARS = 120
-MAX_CONSECUTIVE_WHY = 2
-RAW_SQL_RE = re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE)\b.*\b(FROM|INTO|SET)\b", re.IGNORECASE)
-
-
-@dataclass(frozen=True)
-class Violation:
-    file: str
-    line: int
-    rule: str
-    symbol: str
-    message: str
-    fix_hint: str
-
+BASELINE_FILE = (ROOT := Path(__file__).resolve().parent.parent) / ".arch_lint_baseline.json"
+DIR_RE, TKT_RE = re.compile(r"noqa|type:\s*ignore", re.I), re.compile(r"ticket:\s*\S+|#\d+", re.I)
+WHY_RE, ENC_RE = re.compile(r"^#\s*why:", re.I), re.compile(r"^#.*?coding[:=][ \t]*[-\w.]+", re.I)
+SQL_RE = re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE)\b.*\b(FROM|INTO|SET)\b", re.I)
+CHAT_RE = re.compile(
+    r"刚才|上次|根据(讨论|对话|反馈|要求)|按(用户|评审|上轮)要求|如前所述|本轮|本次(修改|改动|修复)"
+    r"|\b(as requested|per (our )?(discussion|chat|review)|in the previous turn"
+    r"|chat history|as discussed|changed from .* to)\b", re.I)
+MAX_LINES, MAX_DOC_L, MAX_DOC_C, MAX_WHY = 400, 2, 120, 2
+_SZ_PFX, _SZ_SFX = ("tests/",), ("_pb2.py", "_pb2_grpc.py", "_generated.py", ".generated.py")
+_EFS, _DOM, _4XX = frozenset(), frozenset(range(100, 600)), frozenset(range(400, 500))
+_EXEMPT, _HTTP = {"KeyboardInterrupt", "SystemExit", "GeneratorExit"}, {
+    m.name: int(m.value) for m in HTTPStatus}
+_ST_A, _ST_N = {"status_code", "status", "code"}, {"status_code", "code"}
+_LOG_M = {"debug", "info", "warning", "warn", "error", "exception", "critical", "fatal", "log"}
+_HDL_A = {"warn", "print_exc", "print", "write", "writelines",
+          "respond", "notify", "alert", "emit", "report", "record"}
+_EMPTY_C = {"list", "dict", "set", "tuple", "str", "bytes", "bytearray", "frozenset"}
+_BOPS: dict[type[ast.operator], Any] = {
+    ast.FloorDiv: lambda a, b: a // b if b else None, ast.Mod: lambda a, b: a % b if b else None,
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul}
+_COPS: dict[type[ast.cmpop], Any] = {
+    ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt,
+    ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge}
+_R = {
+    "D_MISS": ("DOCS_MISSING", "缺少 {sym}", "恢复 {sym} 并保持双份一致。"),
+    "D_LINK": ("DOCS_NO_SYMLINK", "{sym} 禁软链", "删除软链改为普通文件。"),
+    "D_LONG": ("DOCS_TOO_LONG", "{sym} 共{n}行(>80)", "精简至<=80行，规矩下沉 lint。"),
+    "D_SYNC": ("DOCS_SYNC_MISMATCH", "文档不一致", "执行 cp AGENTS.md CLAUDE.md。"),
+    "S_EXC": ("BAN_SILENT_EXCEPT", "静默吞错 except", "第{ln}行改为 raise 或 logger.exception。"),
+    "S_4XX": ("BAN_SILENT_4XX", "静默吞 4xx({ex})", "第{ln}行调 raise_for_status/logger。"),
+    "B_NEW": ("BASELINE_NEW_ENTRY", "禁增基线豁免", "删除新增指纹 {sym} 并修复违规。"),
+    "BIG": ("FILE_TOO_LARGE", "{sym} 共{n}行(>400)", "拆分 {sym}(超{over}行)至<=400行。"),
+    "SYN": ("SYNTAX_ERROR", "语法错误: {msg}", "修复第{ln}行语法错误后重跑 lint。"),
+    "C_IMP": ("CORE_NO_WEBUI_IMPORT", "反向导入 '{sym}'", "第{ln}行移除 '{sym}' 导入。"),
+    "EVAL": ("BAN_EVAL_EXEC", "禁调 {sym}()", "第{ln}行删除 {sym}() 改 json.loads。"),
+    "SH": ("BAN_SHELL_TRUE", "禁 shell=True", "第{ln}行移除 shell=True 改 argv 列表。"),
+    "SQL": ("WEBUI_NO_RAW_SQL", "webui 禁写裸 SQL", "第{ln}行改调用 TaskService。"),
+    "IGN": ("BAN_UNTICKETED_IGNORE", "禁无工单忽略", "修复第{ln}行根因或追加 ticket:123。"),
+    "CHAT": ("BAN_NEW_COMMENT", "禁对话历史注释", "删第{ln}行，仅留 '# WHY: 技术原因'。"),
+    "WHY": ("BAN_NEW_COMMENT", "连续 '# WHY:' 超2行", "第{rs}-{re}行合并压至<=2行。"),
+    "CMT": ("BAN_NEW_COMMENT", "禁新增 '#' 注释", "删第{ln}行或改为 '# WHY: 技术原因'。"),
+    "DOC": ("DOCSTRING_TOO_LONG", "docstring {nl}行/{nc}字", "精简第{ln}行<=2行且<=120字。"),
+    "FSTR": ("BAN_FLOATING_STRING_COMMENT", "禁悬浮字符串", "删第{ln}行或改 '# WHY: 原因'。")}
+FS, Out = frozenset[int], set[tuple[str, frozenset[int], bool]]
+class Violation(NamedTuple("V", [("file", str), ("line", int), ("rule", str), ("symbol", str),
+                                 ("message", str), ("fix_hint", str)])):
     def fingerprint(self) -> str:
-        raw = f"{self.file}|{self.rule}|{self.symbol}"
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-
+        return hashlib.sha256(f"{self[0]}|{self[2]}|{self[3]}".encode()).hexdigest()[:16]
     def to_baseline_entry(self) -> dict[str, str]:
-        return {
-            "file": self.file,
-            "rule": self.rule,
-            "symbol": self.symbol,
-            "fingerprint": self.fingerprint(),
-        }
-
-
-def _git_changed_files(base_ref: str = "HEAD") -> set[str]:
-    out: set[str] = set()
+        return dict(file=self[0], rule=self[2], symbol=self[3], fingerprint=self.fingerprint())
+def _mk(f: str, ln: int, k: str, sym: str, **kw: Any) -> Violation:
+    return Violation(f, ln, _R[k][0], sym, _R[k][1].format(ln=ln, sym=sym, **kw),
+                     _R[k][2].format(ln=ln, sym=sym, **kw))
+def _gl(args: list[str]) -> tuple[int, str]:
     try:
-        proc = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode == 0:
-            for line in proc.stdout.splitlines():
-                if len(line) >= 4:
-                    path_part = line[3:].strip().split(" -> ")[-1]
-                    out.add(path_part.replace("\\", "/"))
+        return ((p := subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True)
+                 ).returncode, p.stdout)
     except FileNotFoundError:
-        pass
-    target = "HEAD" if base_ref == "HEAD" else _merge_base(base_ref)
-    proc = _git(["diff", "--name-only", target])
-    if proc and proc.returncode == 0:
-        for line in proc.stdout.splitlines():
-            rel = line.strip().replace("\\", "/")
-            if rel:
-                out.add(rel)
-    for rel in _untracked_py_files():
-        out.add(rel)
-    return out
-
-
-def _git(args: list[str]) -> subprocess.CompletedProcess[str] | None:
+        return (1, "")
+def _target(ref: str) -> str:
+    rc, o = (1, "") if ref == "HEAD" else _gl(["merge-base", ref, "HEAD"])
+    return o.strip() if not rc and o.strip() else ref
+def _eval_int(n: ast.AST, c: int) -> int | None:
+    if (lit := _st_int(n)) is not None or _is_st(n):
+        return c if lit is None else lit
+    fn = _BOPS.get(type(n.op)) if isinstance(n, ast.BinOp) else None
+    a, b = (_eval_int(n.left, c), _eval_int(n.right, c)) if fn else (None, None)
+    return fn(a, b) if fn and a is not None and b is not None else None
+def _resolve_base(exp: str | None) -> str | None:
+    def ok(r: str) -> bool:
+        return _gl(["rev-parse", "--verify", "-q", f"{r}^{{commit}}"])[0] == 0
+    if exp:
+        return next((c for c in (exp, f"origin/{exp}") if ok(c)), None)
+    eb = os.environ.get("GITHUB_BASE_REF", "").strip()
+    br = _gl(["rev-parse", "--abbrev-ref", "HEAD"])[1].strip()
+    cs = (f"origin/{eb}", eb, "origin/main", "main") if eb else (
+        ("origin/main", "main") if br != "main" else ())
+    return next((c for c in cs if ok(c)), "HEAD")
+def _untracked() -> list[str]:
+    rc, o = _gl(["ls-files", "--others", "--exclude-standard"])
+    return sorted(r for x in ([] if rc else o.splitlines()) if (
+        r := x.strip().replace("\\", "/")).endswith(".py") and r.startswith(("src/", "tests/")))
+def _changed(br: str) -> set[str]:
+    return set(_untracked()) | {
+        (ln[3:].strip().split(" -> ")[-1] if st else ln.strip()).replace("\\", "/")
+        for st, cmd in ((1, ["status", "--porcelain"]), (0, ["diff", "--name-only", _target(br)]))
+        for rc, txt in [_gl(cmd)] if not rc for ln in txt.splitlines() if (st < 1 or len(ln) >= 4)}
+def _added(base_ref: str) -> dict[str, list[tuple[int, str]]]:
+    res, cur, n = {}, None, 0
+    for ln in _gl(["diff", "-U0", _target(base_ref)])[1].splitlines():
+        if ln.startswith("+++ b/"):
+            res.setdefault(cur := ln[6:].strip(), [])
+        elif ln.startswith("@@ "):
+            n = int(m.group(1)) if (m := re.search(r"\+(\d+)", ln)) else 1
+        elif ln.startswith("diff --git "):
+            cur = None
+        elif cur and ln.startswith("+") and not ln.startswith("+++"):
+            res[cur].append((n, ln[1:]))
+            n += 1
+    return {**res, **{r: list(enumerate((ROOT / r).read_text("utf-8", "replace").splitlines(), 1))
+                      for r in _untracked() if (ROOT / r).is_file()}}
+def _comments(text: str) -> list[tokenize.TokenInfo]:
     try:
-        return subprocess.run(
-            ["git", *args],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except FileNotFoundError:
-        return None
-
-
-def _ref_exists(ref: str) -> bool:
-    proc = _git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"])
-    return bool(proc and proc.returncode == 0)
-
-
-def _current_branch() -> str:
-    proc = _git(["rev-parse", "--abbrev-ref", "HEAD"])
-    return proc.stdout.strip() if proc and proc.returncode == 0 else ""
-
-
-def _resolve_base_ref(explicit_base: str | None) -> str | None:
-    if explicit_base:
-        for cand in (explicit_base, f"origin/{explicit_base}"):
-            if _ref_exists(cand):
-                return cand
-        return None
-    env_base = os.environ.get("GITHUB_BASE_REF", "").strip()
-    if env_base:
-        for cand in (f"origin/{env_base}", env_base, "origin/main", "main"):
-            if _ref_exists(cand):
-                return cand
-    branch = _current_branch()
-    if branch != "main":
-        for cand in ("origin/main", "main"):
-            if _ref_exists(cand):
-                return cand
-    return "HEAD"
-
-
-def _merge_base(base_ref: str) -> str:
-    proc = _git(["merge-base", base_ref, "HEAD"])
-    if proc and proc.returncode == 0 and proc.stdout.strip():
-        return proc.stdout.strip()
-    return base_ref
-
-
-def _parse_diff_added_lines(diff_text: str) -> dict[str, list[tuple[int, str]]]:
-    result: dict[str, list[tuple[int, str]]] = {}
-    current_file: str | None = None
-    cur_line = 0
-    for line in diff_text.splitlines():
-        if line.startswith("diff --git "):
-            current_file = None
-        elif line.startswith("+++ b/"):
-            current_file = line[6:].strip()
-            result.setdefault(current_file, [])
-        elif line.startswith("@@ "):
-            m = re.search(r"\+(\d+)", line)
-            cur_line = int(m.group(1)) if m else 1
-        elif current_file and line.startswith("+") and not line.startswith("+++"):
-            result[current_file].append((cur_line, line[1:]))
-            cur_line += 1
-    return result
-
-
-def _untracked_py_files() -> list[str]:
-    proc = _git(["ls-files", "--others", "--exclude-standard"])
-    if not proc or proc.returncode != 0:
-        return []
-    found: list[str] = []
-    for line in proc.stdout.splitlines():
-        rel = line.strip().replace("\\", "/")
-        if rel.endswith(".py") and rel.startswith(("src/", "tests/")):
-            found.append(rel)
-    return sorted(found)
-
-
-def _git_added_lines_by_file(base_ref: str = "HEAD") -> dict[str, list[tuple[int, str]]]:
-    target = "HEAD" if base_ref == "HEAD" else _merge_base(base_ref)
-    proc = _git(["diff", "-U0", target])
-    result = _parse_diff_added_lines(proc.stdout) if proc and proc.returncode == 0 else {}
-    for rel in _untracked_py_files():
-        path = ROOT / rel
-        if not path.is_file():
-            continue
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        result.setdefault(rel, [])
-        result[rel] = [(idx, line) for idx, line in enumerate(lines, start=1)]
-    return result
-
-
-def _iter_comment_tokens(text: str) -> list[tokenize.TokenInfo]:
-    tokens: list[tokenize.TokenInfo] = []
-    try:
-        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
-            if tok.type == tokenize.COMMENT:
-                tokens.append(tok)
+        return [t for t in tokenize.generate_tokens(io.StringIO(text).readline)
+                if t.type == tokenize.COMMENT]
     except (tokenize.TokenError, IndentationError, SyntaxError):
-        pass
-    return tokens
-
-
-def _is_header_comment(comment: str, lineno: int) -> bool:
-    stripped = comment.strip()
-    if lineno == 1 and stripped.startswith("#!"):
-        return True
-    return lineno <= 2 and bool(ENCODING_RE.match(stripped))
-
-
-def check_docs_sync() -> list[Violation]:
-    violations: list[Violation] = []
-    agents = ROOT / "AGENTS.md"
-    claude = ROOT / "CLAUDE.md"
-    for doc in (agents, claude):
-        if not doc.exists():
-            violations.append(
-                Violation(
-                    file=doc.name,
-                    line=1,
-                    rule="DOCS_MISSING",
-                    symbol=doc.name,
-                    message=f"缺少核心工程说明文件 {doc.name}",
-                    fix_hint="从模板恢复 AGENTS.md 与 CLAUDE.md 并保持普通文件双份同步。",
-                )
-            )
-            return violations
-        if doc.is_symlink():
-            violations.append(
-                Violation(
-                    file=doc.name,
-                    line=1,
-                    rule="DOCS_NO_SYMLINK",
-                    symbol=doc.name,
-                    message=f"{doc.name} 禁止使用符号链接（Windows 易失效）",
-                    fix_hint="删除软链并复制为普通双份同步文件。",
-                )
-            )
-        lines = doc.read_text(encoding="utf-8").splitlines()
-        if len(lines) > 80:
-            violations.append(
-                Violation(
-                    file=doc.name,
-                    line=81,
-                    rule="DOCS_TOO_LONG",
-                    symbol=doc.name,
-                    message=f"{doc.name} 共 {len(lines)} 行，超过 80 行红线",
-                    fix_hint="精简说明，把死规矩下沉至 scripts/arch_lint.py。",
-                )
-            )
-    if agents.read_bytes() != claude.read_bytes():
-        violations.append(
-            Violation(
-                file="CLAUDE.md",
-                line=1,
-                rule="DOCS_SYNC_MISMATCH",
-                symbol="AGENTS==CLAUDE",
-                message="AGENTS.md 与 CLAUDE.md 字节内容不一致",
-                fix_hint="将修改同步复制到另一份文件，保持两文件逐字节一致。",
-            )
-        )
-    return violations
-
-
-_STATUS_DOMAIN = frozenset(range(100, 600))
-_ALL_4XX = frozenset(range(400, 500))
-_HTTP_STATUS_INT = {member.name: int(member.value) for member in HTTPStatus}
-_STATUS_ATTRS = {"status_code", "status", "code"}
-_STATUS_NAMES = {"status_code", "code"}
-_EXEMPT_EXCEPTIONS = {"KeyboardInterrupt", "SystemExit", "GeneratorExit"}
-_LOGGER_METHODS = {
-    "debug",
-    "info",
-    "warning",
-    "warn",
-    "error",
-    "exception",
-    "critical",
-    "fatal",
-    "log",
-}
-
-
-def _http_status_int(node: ast.AST) -> int | None:
-    if isinstance(node, ast.Constant):
-        if isinstance(node.value, bool) or not isinstance(node.value, int):
-            return None
-        return int(node.value)
-    if isinstance(node, ast.Attribute):
-        if node.attr == "value":
-            return _http_status_int(node.value)
-        if node.attr in _HTTP_STATUS_INT:
-            return _HTTP_STATUS_INT[node.attr]
-    return None
-
-
-def _is_status_expr(node: ast.AST) -> bool:
-    if isinstance(node, ast.Attribute):
-        return node.attr in _STATUS_ATTRS
-    if isinstance(node, ast.Name):
-        return node.id in _STATUS_NAMES
-    return False
-
-
-def _contains_status_expr(node: ast.AST) -> bool:
-    return any(
-        isinstance(sub, (ast.Attribute, ast.Name)) and _is_status_expr(sub)
-        for sub in ast.walk(node)
-    )
-
-
-def _eval_status_int_expr(node: ast.AST, code: int) -> int | None:
-    literal = _http_status_int(node)
-    if literal is not None:
-        return literal
-    if _is_status_expr(node):
-        return code
-    if isinstance(node, ast.BinOp):
-        left = _eval_status_int_expr(node.left, code)
-        right = _eval_status_int_expr(node.right, code)
-        if left is None or right is None:
-            return None
-        if isinstance(node.op, ast.FloorDiv):
-            return left // right if right else None
-        if isinstance(node.op, ast.Mod):
-            return left % right if right else None
-        if isinstance(node.op, ast.Add):
-            return left + right
-        if isinstance(node.op, ast.Sub):
-            return left - right
-        if isinstance(node.op, ast.Mult):
-            return left * right
-    return None
-
-
-def _code_container(node: ast.AST) -> frozenset[int] | None:
-    if isinstance(node, ast.Call):
-        func = node.func
-        if isinstance(func, ast.Name) and func.id == "range":
-            values: list[int] = []
-            for arg in node.args:
-                if (
-                    isinstance(arg, ast.Constant)
-                    and isinstance(arg.value, int)
-                    and not isinstance(arg.value, bool)
-                ):
-                    values.append(int(arg.value))
-                else:
-                    return None
-            if 1 <= len(values) <= 3:
-                return frozenset(range(*values))
-            return None
-        return None
-    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        out: set[int] = set()
-        for elt in node.elts:
-            if (
-                isinstance(elt, ast.Constant)
-                and isinstance(elt.value, int)
-                and not isinstance(elt.value, bool)
-            ):
-                out.add(int(elt.value))
-            else:
-                return None
-        return frozenset(out)
-    return None
-
-
-def _compare_sets(
-    left_node: ast.AST, op: ast.cmpop, right_node: ast.AST
-) -> tuple[frozenset[int], frozenset[int]]:
-    horizon = (frozenset(_STATUS_DOMAIN), frozenset(_STATUS_DOMAIN))
-    if not (_contains_status_expr(left_node) or _contains_status_expr(right_node)):
-        return horizon
-    if isinstance(op, (ast.Is, ast.IsNot)):
-        if isinstance(left_node, ast.Constant) and left_node.value is None:
-            other = right_node
-        elif isinstance(right_node, ast.Constant) and right_node.value is None:
-            other = left_node
-        else:
-            return horizon
-        if not _contains_status_expr(other):
-            return horizon
-        if isinstance(op, ast.Is):
-            return (frozenset(), frozenset(_STATUS_DOMAIN))
-        return (frozenset(_STATUS_DOMAIN), frozenset())
-    if isinstance(op, (ast.In, ast.NotIn)):
-        if not (_contains_status_expr(left_node) and not _contains_status_expr(right_node)):
-            return horizon
-        container = _code_container(right_node)
-        if container is None:
-            return horizon
-        true_set: set[int] = set()
-        false_set: set[int] = set()
-        for code in _STATUS_DOMAIN:
-            value = _eval_status_int_expr(left_node, code)
-            if value is None:
-                return horizon
-            hit = value in container
-            if isinstance(op, ast.NotIn):
-                hit = not hit
-            (true_set if hit else false_set).add(code)
-        return (frozenset(true_set), frozenset(false_set))
-    true_set = set()
-    false_set = set()
-    for code in _STATUS_DOMAIN:
-        left = _eval_status_int_expr(left_node, code)
-        right = _eval_status_int_expr(right_node, code)
-        if left is None or right is None:
-            return horizon
-        if isinstance(op, ast.Eq):
-            hit = left == right
-        elif isinstance(op, ast.NotEq):
-            hit = left != right
-        elif isinstance(op, ast.Lt):
-            hit = left < right
-        elif isinstance(op, ast.LtE):
-            hit = left <= right
-        elif isinstance(op, ast.Gt):
-            hit = left > right
-        elif isinstance(op, ast.GtE):
-            hit = left >= right
-        else:
-            return horizon
-        (true_set if hit else false_set).add(code)
-    return (frozenset(true_set), frozenset(false_set))
-
-
-def _eval_cond(node: ast.AST) -> tuple[frozenset[int], frozenset[int]]:
-    horizon = frozenset(_STATUS_DOMAIN)
-    if isinstance(node, ast.BoolOp):
-        parts = [_eval_cond(value) for value in node.values]
-        if isinstance(node.op, ast.And):
-            true_set = horizon
-            false_set: frozenset[int] = frozenset()
-            for part_true, part_false in parts:
-                true_set = true_set & part_true
-                false_set = false_set | part_false
-            return (frozenset(true_set), frozenset(false_set))
-        true_set = frozenset()
-        false_set = horizon
-        for part_true, part_false in parts:
-            true_set = true_set | part_true
-            false_set = false_set & part_false
-        return (frozenset(true_set), frozenset(false_set))
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-        true_set, false_set = _eval_cond(node.operand)
-        return (false_set, true_set)
-    if isinstance(node, ast.Compare):
-        parts = []
-        current = node.left
-        for op, comparator in zip(node.ops, node.comparators):
-            parts.append(_compare_sets(current, op, comparator))
-            current = comparator
-        true_set = horizon
-        false_set = frozenset()
-        for part_true, part_false in parts:
-            true_set = true_set & part_true
-            false_set = false_set | part_false
-        return (frozenset(true_set), frozenset(false_set))
-    return (horizon, horizon)
-
-
-def _cond_sets(node: ast.AST) -> tuple[frozenset[int], frozenset[int]] | None:
-    if not _contains_status_expr(node):
-        return None
-    return _eval_cond(node)
-
-
-def _is_empty_value(node: ast.AST | None) -> bool:
-    if node is None:
-        return True
-    if isinstance(node, ast.Constant):
-        value = node.value
-        if value is None or value is False or value == "" or value == b"":
-            return True
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0:
-            return True
-        return False
-    if isinstance(node, (ast.List, ast.Tuple, ast.Set)) and not node.elts:
-        return True
-    if isinstance(node, ast.Dict) and not node.keys:
-        return True
-    if (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id
-        in {"list", "dict", "set", "tuple", "str", "bytes", "bytearray", "frozenset"}
-        and not node.args
-        and not node.keywords
-    ):
-        return True
-    if isinstance(node, ast.BoolOp):
-        if isinstance(node.op, ast.Or):
-            return all(_is_empty_value(value) for value in node.values)
-        if isinstance(node.op, ast.And):
-            return any(_is_empty_value(value) for value in node.values)
-    if isinstance(node, ast.IfExp):
-        return _is_empty_value(node.body) and _is_empty_value(node.orelse)
-    return False
-
-
-def _is_empty_return(node: ast.AST) -> bool:
-    if isinstance(node, ast.Return):
-        return _is_empty_value(node.value)
-    return _is_empty_value(node)
-
-
-def _is_trivial_assert(node: ast.AST) -> bool:
-    return isinstance(node, ast.Constant) and bool(node.value)
-
-
-def _receiver_text(node: ast.AST) -> str:
-    if isinstance(node, ast.Name):
-        return node.id.lower()
-    if isinstance(node, ast.Attribute):
-        return f"{_receiver_text(node.value)}.{node.attr}".lower()
-    if isinstance(node, ast.Call):
-        return _receiver_text(node.func)
-    return ""
-
-
-def _is_handling_call(node: ast.Call) -> bool:
-    func = node.func
-    if isinstance(func, ast.Name):
-        return func.id.lower() in {"print", "warn", "exit", "quit"}
-    if not isinstance(func, ast.Attribute):
-        return False
-    attr = func.attr.lower()
-    receiver = _receiver_text(func.value)
-    if attr == "raise_for_status":
-        return True
-    if attr in _LOGGER_METHODS and "log" in receiver:
-        return True
-    if attr in {"exit", "_exit"} and ("sys" in receiver or "os" in receiver):
-        return True
-    if attr in {"warn", "print_exc", "print"}:
-        return True
-    if attr in {
-        "write",
-        "writelines",
-        "respond",
-        "notify",
-        "alert",
-        "emit",
-        "report",
-        "record",
-    }:
-        return True
-    return "send" in attr
-
-
-def _is_handler_call(node: ast.Call) -> bool:
-    return _is_handling_call(node)
-
-
-def _is_suppress_call(node: ast.AST) -> bool:
-    if not isinstance(node, ast.Call):
-        return False
-    func = node.func
-    if isinstance(func, ast.Attribute):
-        return func.attr == "suppress"
-    if isinstance(func, ast.Name):
-        return func.id == "suppress"
-    return False
-
-
-def _handler_type_names(handler: ast.ExceptHandler) -> list[str]:
-    node = handler.type
-    if node is None:
         return []
-    names: list[str] = []
-
-    def collect(current: ast.AST) -> None:
-        if isinstance(current, ast.Tuple):
-            for elt in current.elts:
-                collect(elt)
-        elif isinstance(current, ast.Name):
-            names.append(current.id)
-        elif isinstance(current, ast.Attribute):
-            names.append(current.attr)
-        else:
-            names.append("")
-
-    collect(node)
-    return names
-
-
-def _handler_exempt(handler: ast.ExceptHandler) -> bool:
-    names = _handler_type_names(handler)
-    return bool(names) and all(name in _EXEMPT_EXCEPTIONS for name in names)
-
-
-def _catches_http(handler: ast.ExceptHandler) -> bool:
-    if handler.type is None:
+def check_docs_sync() -> list[Violation]:
+    a, c = ROOT / "AGENTS.md", ROOT / "CLAUDE.md"
+    if (m := next((d.name for d in (a, c) if not d.exists()), None)):
+        return [_mk(m, 1, "D_MISS", m)]
+    out = [_mk(d.name, 1, "D_LINK", d.name) for d in (a, c) if d.is_symlink()] + [
+        _mk(d.name, 81, "D_LONG", d.name, n=n) for d in (a, c)
+        if (n := len(d.read_text("utf-8").splitlines())) > 80]
+    eq = a.read_bytes() == c.read_bytes()
+    return out + ([] if eq else [_mk("CLAUDE.md", 1, "D_SYNC", "AGENTS==CLAUDE")])
+def _is_st(n: ast.AST) -> bool:
+    return (n.attr in _ST_A if isinstance(n, ast.Attribute) else
+            isinstance(n, ast.Name) and n.id in _ST_N)
+def _st_int(n: ast.AST, http: bool = True) -> int | None:
+    return int(n.value) if isinstance(n, ast.Constant) and type(n.value) is int else (
+        (_st_int(n.value) if n.attr == "value" else _HTTP.get(n.attr))
+        if http and isinstance(n, ast.Attribute) else None)
+def _box(n: ast.AST) -> FS | None:
+    r = isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "range"
+    raw = n.args if r else (n.elts if isinstance(n, (ast.List, ast.Tuple, ast.Set)) else None)
+    vs = [_st_int(a, False) for a in raw] if raw and (not r or 0 < len(raw) < 4) else (
+        [] if raw is not None and not r else [None])
+    return frozenset(range(*vs) if r else vs) if None not in vs else None
+def _cmp_sets(lv: ast.AST, op: ast.cmpop, rv: ast.AST) -> tuple[FS, FS]:
+    hl, hr = any(_is_st(s) for s in ast.walk(lv)), any(_is_st(s) for s in ast.walk(rv))
+    if not (hl or hr):
+        return (_DOM, _DOM)
+    if isinstance(op, (ast.Is, ast.IsNot)):
+        o = rv if isinstance(lv, ast.Constant) and lv.value is None else (
+            lv if isinstance(rv, ast.Constant) and rv.value is None else None)
+        ok = o is not None and any(_is_st(s) for s in ast.walk(o))
+        return ((_EFS, _DOM) if isinstance(op, ast.Is) else (_DOM, _EFS)) if ok else (_DOM, _DOM)
+    if isinstance(op, (ast.In, ast.NotIn)):
+        b, neg = (_box(rv) if hl and not hr else None), isinstance(op, ast.NotIn)
+        ps = [(c, _eval_int(lv, c)) for c in _DOM] if b is not None else []
+        ok = bool(ps) and all(v is not None for _, v in ps)
+        ts = frozenset(c for c, v in ps if (v not in b if neg else v in b)) if ok else _EFS
+        return (ts, _DOM - ts) if ok else (_DOM, _DOM)
+    fn, ps3 = _COPS.get(type(op)), [(c, _eval_int(lv, c), _eval_int(rv, c)) for c in _DOM]
+    ok = fn is not None and all(a is not None and b is not None for _, a, b in ps3)
+    return (ts := frozenset(c for c, a, b in ps3 if fn(a, b)), _DOM - ts) if ok else (_DOM, _DOM)
+def _eval_cond(n: ast.AST) -> tuple[FS, FS]:
+    if isinstance(n, ast.BoolOp):
+        ts, fs = zip(*(_eval_cond(v) for v in n.values))
+        return (_DOM.intersection(*ts), _EFS.union(*fs)) if isinstance(n.op, ast.And) else (
+            _EFS.union(*ts), _DOM.intersection(*fs))
+    if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
+        return _eval_cond(n.operand)[::-1]
+    ps = [_cmp_sets(a, o, b) for a, o, b in zip(
+        [n.left, *n.comparators], n.ops, n.comparators)] if isinstance(n, ast.Compare) else ()
+    return (_DOM.intersection(*(p[0] for p in ps)), _EFS.union(*(p[1] for p in ps))) if ps else (
+        _DOM, _DOM)
+def _is_empty(n: ast.AST | None) -> bool:
+    if n is None or (isinstance(n, (ast.List, ast.Tuple, ast.Set, ast.Dict))
+                     and not (n.keys if isinstance(n, ast.Dict) else n.elts)):
         return True
-    names = _handler_type_names(handler)
-    return any(name in {"HTTPError", "Exception", "BaseException"} for name in names)
-
-
-def _pattern_irrefutable(pattern: ast.AST) -> bool:
-    if isinstance(pattern, ast.MatchAs) and pattern.pattern is None:
-        return True
-    if isinstance(pattern, ast.MatchOr):
-        return any(_pattern_irrefutable(item) for item in pattern.patterns)
-    return False
-
-
-def _pattern_codes(pattern: ast.AST) -> frozenset[int]:
-    if isinstance(pattern, ast.MatchValue):
-        value = _http_status_int(pattern.value)
-        if value is not None:
-            return frozenset({value}) if value in _STATUS_DOMAIN else frozenset()
-        if isinstance(pattern.value, ast.Constant):
-            return frozenset()
-        return frozenset(_STATUS_DOMAIN)
-    if isinstance(pattern, ast.MatchSingleton):
-        return frozenset()
-    if isinstance(pattern, ast.MatchAs):
-        if pattern.pattern is None:
-            return frozenset(_STATUS_DOMAIN)
-        return _pattern_codes(pattern.pattern)
-    if isinstance(pattern, ast.MatchOr):
-        out: frozenset[int] = frozenset()
-        for item in pattern.patterns:
-            out |= _pattern_codes(item)
-        return out
-    return frozenset(_STATUS_DOMAIN)
-
-
-def _flow_stmts(
-    stmts: list[ast.stmt],
-    initial_handled: bool = False,
-    in_loop: bool = False,
-) -> set[tuple[str, bool]]:
-    outcomes: set[tuple[str, bool]] = {("fall", initial_handled)}
-    for stmt in stmts:
-        next_out: set[tuple[str, bool]] = set()
-        for kind, handled in outcomes:
-            if kind != "fall":
-                next_out.add((kind, handled))
-            else:
-                next_out.update(_flow_stmt(stmt, handled, in_loop))
-        outcomes = next_out
-    return outcomes
-
-
-def _flow_finally_generic(
-    base: set[tuple[str, bool]],
-    finalbody: list[ast.stmt],
-    in_loop: bool,
-) -> set[tuple[str, bool]]:
-    combined: set[tuple[str, bool]] = set()
-    for kind, handled in base:
-        fin_out = _flow_stmts(finalbody, False, in_loop)
-        fin_falls = [fh for fk, fh in fin_out if fk == "fall"]
-        fin_terms = {(fk, fh) for fk, fh in fin_out if fk != "fall"}
-        for fh in fin_falls:
-            combined.add((kind, handled or fh))
-        combined |= fin_terms
-    return combined
-
-
-def _flow_stmt(stmt: ast.stmt, handled: bool, in_loop: bool) -> set[tuple[str, bool]]:
-    if isinstance(stmt, ast.Expr):
-        if isinstance(stmt.value, ast.Call) and _is_handling_call(stmt.value):
-            return {("fall", True)}
-        return {("fall", handled)}
-    if isinstance(stmt, ast.Raise):
-        return {("raise", handled)}
-    if isinstance(stmt, ast.Assert):
-        if _is_trivial_assert(stmt.test):
-            return {("fall", handled)}
-        return {("fall", True)}
-    if isinstance(stmt, ast.Return):
-        if _is_empty_value(stmt.value):
-            return {("ret_empty", handled)}
-        return {("ret_value", True)}
-    if isinstance(stmt, ast.Break):
-        return {("break", handled)}
-    if isinstance(stmt, ast.Continue):
-        return {("continue", handled)}
-    if isinstance(stmt, ast.If):
-        body_out = _flow_stmts(stmt.body, handled, in_loop)
-        if stmt.orelse:
-            else_out = _flow_stmts(stmt.orelse, handled, in_loop)
-        else:
-            else_out = {("fall", handled)}
-        return body_out | else_out
-    if isinstance(stmt, (ast.With, ast.AsyncWith)):
-        body_out = _flow_stmts(stmt.body, handled, in_loop)
-        if any(_is_suppress_call(item.context_expr) for item in stmt.items):
-            return {
-                ("fall", h) if kind == "raise" else (kind, h)
-                for kind, h in body_out
-            }
-        return body_out
-    if isinstance(stmt, (ast.Try, ast.TryStar)):
-        body_out = _flow_stmts(stmt.body, handled, in_loop)
-        result = {item for item in body_out if item[0] != "fall"}
-        falls = [item[1] for item in body_out if item[0] == "fall"]
-        if stmt.orelse:
-            for fall_handled in falls:
-                result |= _flow_stmts(stmt.orelse, fall_handled, in_loop)
-        else:
-            result |= {("fall", fall_handled) for fall_handled in falls}
-        for handler in stmt.handlers:
-            result |= _flow_stmts(handler.body, handled, in_loop)
-        if stmt.finalbody:
-            result = _flow_finally_generic(result, stmt.finalbody, in_loop)
-        return result
-    if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
-        body_out = _flow_stmts(stmt.body, handled, True)
-        result: set[tuple[str, bool]] = set()
-        for kind, item_handled in body_out:
-            if kind in {"break", "continue"}:
-                result.add(("fall", item_handled))
-            else:
-                result.add((kind, item_handled))
-        result.add(("fall", handled))
-        if stmt.orelse:
-            result |= _flow_stmts(stmt.orelse, handled, in_loop)
-        return result
-    if isinstance(stmt, ast.Match):
-        result = set()
-        irrefutable = False
-        for case in stmt.cases:
-            result |= _flow_stmts(case.body, handled, in_loop)
-            if case.guard is None and _pattern_irrefutable(case.pattern):
-                irrefutable = True
-        if not irrefutable:
-            result.add(("fall", handled))
-        return result
-    return {("fall", handled)}
-
-
-def _is_silent_outcomes(outcomes: set[tuple[str, bool]]) -> bool:
-    for kind, handled in outcomes:
-        if kind in {"raise", "ret_value"} or handled:
-            continue
-        return True
-    return False
-
-
-def _body_has_handling(body: list[ast.stmt]) -> bool:
-    return not _is_silent_outcomes(_flow_stmts(body))
-
-
-def _emit4_branch_silent(
-    outcomes: set[tuple[str, frozenset[int], bool]],
-    lineno: int,
-    emit: Any,
-) -> set[tuple[str, frozenset[int], bool]]:
-    cleaned: set[tuple[str, frozenset[int], bool]] = set()
-    for kind, statuses, handled in outcomes:
-        if kind in {"fall", "break", "continue"} and statuses and not handled:
-            emit(statuses, lineno)
-            cleaned.add((kind, frozenset(), handled))
-        else:
-            cleaned.add((kind, statuses, handled))
-    return cleaned
-
-
-def _flow4_stmts(
-    stmts: list[ast.stmt],
-    incoming: frozenset[int],
-    emit: Any,
-    initial_handled: bool = False,
-) -> set[tuple[str, frozenset[int], bool]]:
-    states: set[tuple[frozenset[int], bool]] = {(incoming, initial_handled)}
-    terminals: set[tuple[str, frozenset[int], bool]] = set()
-    for stmt in stmts:
-        next_states: set[tuple[frozenset[int], bool]] = set()
-        for active, handled in states:
-            for kind, statuses, item_handled in _flow4_stmt(stmt, active, handled, emit):
-                if kind == "fall":
-                    next_states.add((statuses, item_handled))
-                else:
-                    terminals.add((kind, statuses, item_handled))
-        states = next_states
+    if isinstance(n, ast.Constant):
+        return n.value in (None, False, "", b"") or (type(n.value) in (int, float) and n.value == 0)
+    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+        return n.func.id in _EMPTY_C and not n.args and not n.keywords
+    return ((all if isinstance(n.op, ast.Or) else any)(_is_empty(v) for v in n.values)
+            if isinstance(n, ast.BoolOp) else isinstance(n, ast.IfExp)
+            and _is_empty(n.body) and _is_empty(n.orelse))
+def _recv(n: ast.AST) -> str:
+    return (f"{_recv(n.value)}.{n.attr}".lower() if isinstance(n, ast.Attribute) else
+            n.id.lower() if isinstance(n, ast.Name) else
+            _recv(n.func) if isinstance(n, ast.Call) else "")
+def _is_hdl_call(n: ast.Call) -> bool:
+    if isinstance(fn := n.func, ast.Name):
+        return fn.id.lower() in {"print", "warn", "exit", "quit"}
+    a, r = (fn.attr.lower(), _recv(fn.value)) if isinstance(fn, ast.Attribute) else ("", "")
+    return bool(a) and (a == "raise_for_status" or a in _HDL_A or "send" in a or (
+        a in _LOG_M and "log" in r) or (a in {"exit", "_exit"} and ("sys" in r or "os" in r)))
+def _hnames(n: ast.AST | None) -> list[str]:
+    return [x for e in n.elts for x in _hnames(e)] if isinstance(n, ast.Tuple) else (
+        [n.id if isinstance(n, ast.Name) else getattr(n, "attr", "")] if n else [])
+def _pat_codes(p: ast.AST) -> FS:
+    if isinstance(p, ast.MatchValue):
+        v = _st_int(p.value)
+        return (frozenset({v}) if v in _DOM else _EFS) if v is not None else (
+            _EFS if isinstance(p.value, ast.Constant) else _DOM)
+    return ((_DOM if p.pattern is None else _pat_codes(p.pattern)) if isinstance(p, ast.MatchAs)
+            else _EFS.union(*(_pat_codes(i) for i in p.patterns)) if isinstance(p, ast.MatchOr)
+            else (_EFS if isinstance(p, ast.MatchSingleton) else _DOM))
+def _em(out: Out, ln: int, emit: Any) -> Out:
+    return {(k, _EFS, hd) if emit and k in {"fall", "break", "continue"} and st and not hd
+            and not emit(st, ln) else (k, st, hd) for k, st, hd in out}
+def _flow(stmts: list[ast.stmt], act: FS, h: bool, emit: Any) -> Out:
+    states, terms = {(act, h)}, set()
+    for s in stmts:
+        states = {(st, ih) for a, hd in states for k, st, ih in _flow_s(s, a, hd, emit)
+                  if k == "fall" or (terms.add((k, st, ih)) and False)}
         if not states:
             break
-    outcomes = set(terminals)
-    for active, handled in states:
-        outcomes.add(("fall", active, handled))
-    return outcomes
-
-
-def _flow4_match(
-    stmt: ast.Match,
-    active: frozenset[int],
-    handled: bool,
-    emit: Any,
-) -> set[tuple[str, frozenset[int], bool]]:
-    if _is_status_expr(stmt.subject):
-        base = active if active else _ALL_4XX
-        remaining = frozenset(base)
-        outcomes: set[tuple[str, frozenset[int], bool]] = set()
-        for case in stmt.cases:
-            codes = _pattern_codes(case.pattern)
-            matched = frozenset(codes & remaining)
-            body_out = _flow4_stmts(case.body, matched, emit, initial_handled=handled)
-            if matched:
-                body_out = _emit4_branch_silent(body_out, stmt.lineno, emit)
-            outcomes |= body_out
-            if case.guard is None:
-                remaining = remaining - matched
-            else:
-                outcomes.add(("fall", matched, handled))
-        if remaining:
-            outcomes.add(("fall", remaining, False))
-        return outcomes
-    outcomes = set()
-    irrefutable = False
-    for case in stmt.cases:
-        outcomes |= _flow4_stmts(case.body, active, emit, initial_handled=handled)
-        if case.guard is None and _pattern_irrefutable(case.pattern):
-            irrefutable = True
-    if not irrefutable:
-        outcomes.add(("fall", active, handled))
-    return outcomes
-
-
-def _flow4_try(
-    stmt: ast.Try | ast.TryStar,
-    active: frozenset[int],
-    handled: bool,
-    emit: Any,
-) -> set[tuple[str, frozenset[int], bool]]:
-    body_out = _flow4_stmts(stmt.body, active, emit, initial_handled=handled)
-    result = {item for item in body_out if item[0] != "fall"}
-    falls = [
-        (statuses, item_handled)
-        for kind, statuses, item_handled in body_out
-        if kind == "fall"
-    ]
-    if stmt.orelse:
-        for statuses, item_handled in falls:
-            result |= _flow4_stmts(
-                stmt.orelse, statuses, emit, initial_handled=item_handled
-            )
-    else:
-        result |= {("fall", statuses, item_handled) for statuses, item_handled in falls}
-    for handler in stmt.handlers:
-        if _catches_http(handler):
-            handler_out = _flow4_stmts(
-                handler.body, _ALL_4XX, emit, initial_handled=False
-            )
-            cleaned: set[tuple[str, frozenset[int], bool]] = set()
-            for kind, statuses, item_handled in handler_out:
-                if (
-                    kind in {"fall", "break", "continue"}
-                    and statuses
-                    and not item_handled
-                ):
-                    emit(statuses, handler.lineno)
-                    cleaned.add((kind, frozenset(), item_handled))
-                else:
-                    cleaned.add((kind, statuses, item_handled))
-            result |= cleaned
-        else:
-            result |= _flow4_stmts(handler.body, active, emit, initial_handled=handled)
-    if stmt.finalbody:
-        combined: set[tuple[str, frozenset[int], bool]] = set()
-        for kind, statuses, item_handled in result:
-            fin_out = _flow4_stmts(stmt.finalbody, statuses, emit, initial_handled=False)
-            fin_falls = [
-                (f_statuses, f_handled)
-                for f_kind, f_statuses, f_handled in fin_out
-                if f_kind == "fall"
-            ]
-            fin_terms = {item for item in fin_out if item[0] != "fall"}
-            for f_statuses, f_handled in fin_falls:
-                merged_statuses = (statuses | f_statuses) if f_statuses else statuses
-                combined.add((kind, merged_statuses, item_handled or f_handled))
-            combined |= fin_terms
-        result = combined
-    return result
-
-
-def _flow4_stmt(
-    stmt: ast.stmt,
-    active: frozenset[int],
-    handled: bool,
-    emit: Any,
-) -> set[tuple[str, frozenset[int], bool]]:
-    if isinstance(stmt, ast.Expr):
-        if isinstance(stmt.value, ast.Call) and _is_handling_call(stmt.value):
-            return {("fall", frozenset(), False)}
-        return {("fall", active, handled)}
-    if isinstance(stmt, ast.Raise):
-        return {("raise", active, handled)}
-    if isinstance(stmt, ast.Assert):
-        if _is_trivial_assert(stmt.test):
-            return {("fall", active, handled)}
-        return {("fall", frozenset(), handled)}
-    if isinstance(stmt, ast.Return):
-        if _is_empty_value(stmt.value):
-            if active and not handled:
-                emit(active, stmt.lineno)
-            return {("ret_empty", active, handled)}
-        return {("ret_value", frozenset(), True)}
-    if isinstance(stmt, ast.Break):
-        return {("break", active, handled)}
-    if isinstance(stmt, ast.Continue):
-        return {("continue", active, handled)}
-    if isinstance(stmt, ast.If):
-        sets = _cond_sets(stmt.test)
-        if sets is not None:
-            base = active if active else _ALL_4XX
-            true_set = frozenset(sets[0] & base)
-            false_set = frozenset(sets[1] & base)
-            true_out = _flow4_stmts(
-                stmt.body, true_set, emit, initial_handled=handled
-            )
-            if true_set:
-                true_out = _emit4_branch_silent(true_out, stmt.lineno, emit)
-            if stmt.orelse:
-                false_out = _flow4_stmts(
-                    stmt.orelse, false_set, emit, initial_handled=handled
-                )
-                if false_set:
-                    false_out = _emit4_branch_silent(false_out, stmt.lineno, emit)
-            else:
-                false_out = {("fall", false_set, handled)}
-            return true_out | false_out
-        true_out = _flow4_stmts(stmt.body, active, emit, initial_handled=handled)
-        if stmt.orelse:
-            false_out = _flow4_stmts(
-                stmt.orelse, active, emit, initial_handled=handled
-            )
-        else:
-            false_out = {("fall", active, handled)}
-        return true_out | false_out
-    if isinstance(stmt, ast.Match):
-        return _flow4_match(stmt, active, handled, emit)
-    if isinstance(stmt, (ast.With, ast.AsyncWith)):
-        body_out = _flow4_stmts(stmt.body, active, emit, initial_handled=handled)
-        if any(_is_suppress_call(item.context_expr) for item in stmt.items):
-            return {
-                ("fall", statuses, item_handled)
-                if kind == "raise"
-                else (kind, statuses, item_handled)
-                for kind, statuses, item_handled in body_out
-            }
-        return body_out
-    if isinstance(stmt, (ast.Try, ast.TryStar)):
-        return _flow4_try(stmt, active, handled, emit)
-    if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
-        body_out = _flow4_stmts(stmt.body, active, emit, initial_handled=handled)
-        result: set[tuple[str, frozenset[int], bool]] = set()
-        for kind, statuses, item_handled in body_out:
-            if kind in {"break", "continue"}:
-                result.add(("fall", statuses, item_handled))
-            else:
-                result.add((kind, statuses, item_handled))
-        result.add(("fall", active, handled))
-        if stmt.orelse:
-            result |= _flow4_stmts(
-                stmt.orelse, active, emit, initial_handled=handled
-            )
-        return result
-    return {("fall", active, handled)}
-
-
-def _check_4xx(rel: str, tree: ast.AST) -> list[Violation]:
-    violations: list[Violation] = []
-
-    def emit(statuses: frozenset[int], lineno: int) -> None:
-        in_4xx = sorted(code for code in statuses if 400 <= code <= 499)
-        if not in_4xx:
-            return
-        violations.append(
-            Violation(
-                file=rel,
-                line=lineno,
-                rule="BAN_SILENT_4XX",
-                symbol=f"http4xx:{lineno}",
-                message=f"禁止静默吞掉 HTTP 4xx 状态分支（涉及状态码示例: {in_4xx[:4]}）",
-                fix_hint="显式 raise、记录告警日志或返回明确的错误响应，不要静默 pass 或返回空值。",
-            )
-        )
-
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            _flow4_stmts(node.body, frozenset(), emit)
-    return violations
-
-
-def _check_silent_errors(
-    rel: str,
-    tree: ast.AST,
-    is_test: bool = False,
-) -> list[Violation]:
-    violations: list[Violation] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ExceptHandler) and not _handler_exempt(node):
-            if not _body_has_handling(node.body):
-                violations.append(
-                    Violation(
-                        file=rel,
-                        line=node.lineno,
-                        rule="BAN_SILENT_EXCEPT",
-                        symbol=f"except:{node.lineno}",
-                        message="检测到静默吞错的 except 处理器（无 raise、日志或明确错误响应）",
-                        fix_hint=(
-                            "显式 raise、记录日志或返回明确的错误响应，"
-                            "禁止空 pass 或空值返回。"
-                        ),
-                    )
-                )
-    violations.extend(_check_4xx(rel, tree))
-    return violations
-
-
-def check_baseline_tamper(base_ref: str) -> list[Violation]:
-    if not base_ref or base_ref == "HEAD" or not _ref_exists(base_ref):
-        return []
-    target = _merge_base(base_ref)
-    proc = _git(["show", f"{target}:.arch_lint_baseline.json"])
-    base_raw = proc.stdout if proc and proc.returncode == 0 else ""
+    return terms | {("fall", a, hd) for a, hd in states}
+def _flow_s(s: ast.stmt, act: FS, h: bool, emit: Any) -> Out:
+    t = type(s)
+    if t is ast.Expr:
+        return {("fall", _EFS, emit is None) if isinstance(s.value, ast.Call)
+                and _is_hdl_call(s.value) else ("fall", act, h)}
+    if t in (ast.Raise, ast.Break, ast.Continue):
+        return {(t.__name__.lower(), act, h)}
+    if t is ast.Assert:
+        return {("fall", act, h) if isinstance(s.test, ast.Constant) and bool(s.test.value)
+                else ("fall", _EFS, emit is None or h)}
+    if t is ast.Return:
+        if not _is_empty(s.value):
+            return {("ret_value", _EFS, True)}
+        emit(act, s.lineno) if emit and act and not h else None
+        return {("ret_empty", act, h)}
+    if t is ast.If:
+        if emit and any(_is_st(x) for x in ast.walk(s.test)):
+            ts, fs = (m & (act or _4XX) for m in _eval_cond(s.test))
+            return _em(_flow(s.body, ts, h, emit), s.lineno, emit) | (
+                _em(_flow(s.orelse, fs, h, emit), s.lineno, emit)
+                if s.orelse else {("fall", fs, h)})
+        return _flow(s.body, act, h, emit) | (
+            _flow(s.orelse, act, h, emit) if s.orelse else {("fall", act, h)})
+    if t is ast.Match:
+        if emit and _is_st(s.subject):
+            rem, out = act or _4XX, set()
+            for c in s.cases:
+                mt = _pat_codes(c.pattern) & rem
+                out |= _em(_flow(c.body, mt, h, emit), s.lineno, emit)
+                rem = rem - mt if c.guard is None else rem
+                out.add(("fall", mt, h)) if c.guard is not None else None
+            return out | ({("fall", rem, False)} if rem else set())
+        out = set().union(*(_flow(c.body, act, h, emit) for c in s.cases)) if s.cases else set()
+        ir = any(c.guard is None and (
+            isinstance(c.pattern, ast.MatchAs) and c.pattern.pattern is None
+            or isinstance(c.pattern, ast.MatchOr)
+            and any(isinstance(i, ast.MatchAs) and i.pattern is None for i in c.pattern.patterns))
+            for c in s.cases)
+        return out if ir else out | {("fall", act, h)}
+    if t in (ast.With, ast.AsyncWith):
+        sup = any(isinstance(i.context_expr, ast.Call) and getattr(
+            i.context_expr.func, "attr", getattr(i.context_expr.func, "id", "")) == "suppress"
+            for i in s.items)
+        return {("fall", st, ih) if sup and k == "raise" else (k, st, ih)
+                for k, st, ih in _flow(s.body, act, h, emit)}
+    if t in (ast.Try, ast.TryStar):
+        bo = _flow(s.body, act, h, emit)
+        res = {x for x in bo if x[0] != "fall"} | {
+            o for k, st, ih in bo if k == "fall"
+            for o in (_flow(s.orelse, st, ih, emit) if s.orelse else {("fall", st, ih)})}
+        for hd in s.handlers:
+            ht = emit and (hd.type is None or any(
+                n in {"HTTPError", "Exception", "BaseException"} for n in _hnames(hd.type)))
+            sub = _flow(hd.body, _4XX if ht else act, False if ht else h, emit)
+            res |= _em(sub, hd.lineno, emit) if ht else sub
+        return res if not s.finalbody else {
+            o for k, st, ih in res for fo in (_flow(s.finalbody, st, False, emit),)
+            for o in ({(k, st | fs if fs else st, ih or fh) for fk, fs, fh in fo if fk == "fall"}
+                      | {x for x in fo if x[0] != "fall"})}
+    return {("fall", st, ih) if k in {"break", "continue"} else (k, st, ih)
+            for k, st, ih in _flow(s.body, act, h, emit)} | {("fall", act, h)} | (
+                _flow(s.orelse, act, h, emit) if s.orelse else set()) if t in (
+                    ast.For, ast.AsyncFor, ast.While) else {("fall", act, h)}
+def _body_has_handling(body: list[ast.stmt]) -> bool:
+    return all(k in {"raise", "ret_value"} or hd for k, _, hd in _flow(body, _EFS, False, None))
+def _check_silent_errors(rel: str, tree: ast.AST, is_test: bool = False) -> list[Violation]:
+    out: list[Violation] = []
+    def emit(statuses: FS, ln: int) -> None:
+        if (bad := sorted(c for c in statuses if 400 <= c <= 499)):
+            out.append(_mk(rel, ln, "S_4XX", f"http4xx:{ln}", ex=bad[:4]))
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ExceptHandler):
+            ns = _hnames(n.type)
+            out += [] if (ns and all(x in _EXEMPT for x in ns)) or _body_has_handling(n.body) else [
+                _mk(rel, n.lineno, "S_EXC", f"except:{n.lineno}")]
+        elif isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            _flow(n.body, _EFS, False, emit)
+    return out
+def _json_list(raw: str) -> list[Any]:
     try:
-        base_items = json.loads(base_raw) if base_raw.strip() else []
+        return d if isinstance(d := json.loads(raw) if raw.strip() else [], list) else []
     except json.JSONDecodeError:
-        base_items = []
-    if not isinstance(base_items, list):
-        base_items = []
-    base_fps = {
-        item.get("fingerprint") for item in base_items if isinstance(item, dict)
-    }
-    head_items: Any = []
-    if BASELINE_FILE.exists():
-        try:
-            head_items = json.loads(BASELINE_FILE.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            head_items = []
-    if not isinstance(head_items, list):
-        head_items = []
-    violations: list[Violation] = []
-    for item in head_items:
-        if not isinstance(item, dict):
-            continue
-        fingerprint = item.get("fingerprint")
-        if fingerprint and fingerprint not in base_fps:
-            violations.append(
-                Violation(
-                    file=".arch_lint_baseline.json",
-                    line=1,
-                    rule="BASELINE_NEW_ENTRY",
-                    symbol=str(fingerprint),
-                    message="禁止通过新增 .arch_lint_baseline.json 存量豁免绕过架构门禁",
-                    fix_hint="移除新增基线条目并修复对应违规，不得扩大存量基线。",
-                )
-            )
-    return violations
-
-
+        return []
+def check_baseline_tamper(base_ref: str) -> list[Violation]:
+    if not base_ref or base_ref == "HEAD" or _gl(["rev-parse", "--verify", "-q", base_ref])[0]:
+        return []
+    rc, raw = _gl(["show", f"{_target(base_ref)}:.arch_lint_baseline.json"])
+    bfps = {i.get("fingerprint") for i in _json_list("" if rc else raw) if isinstance(i, dict)}
+    return [_mk(".arch_lint_baseline.json", 1, "B_NEW", str(fp))
+            for i in _json_list(BASELINE_FILE.read_text("utf-8") if BASELINE_FILE.exists() else "")
+            if isinstance(i, dict) and (fp := i.get("fingerprint")) and fp not in bfps]
 def check_python_file(path: Path) -> list[Violation]:
-    rel = path.relative_to(ROOT).as_posix()
-    text = path.read_text(encoding="utf-8")
-    lines = text.splitlines()
-    violations: list[Violation] = []
-
-    if len(lines) > 400:
-        violations.append(
-            Violation(
-                file=rel,
-                line=401,
-                rule="FILE_TOO_LARGE",
-                symbol=rel,
-                message=f"{rel} 共 {len(lines)} 行，超过 400 行硬红线",
-                fix_hint="按业务职责拆分为独立模块文件（单文件 <= 400 行）。",
-            )
-        )
-
+    rel, lines = path.relative_to(ROOT).as_posix(), (text := path.read_text("utf-8")).splitlines()
+    out = [] if len(lines) <= MAX_LINES or rel.startswith(_SZ_PFX) or rel.endswith(
+        _SZ_SFX) or "/generated/" in f"/{rel}" else [
+        _mk(rel, MAX_LINES + 1, "BIG", rel, n=len(lines), over=len(lines) - MAX_LINES)]
     try:
         tree = ast.parse(text, filename=rel)
     except SyntaxError as exc:
-        violations.append(
-            Violation(
-                file=rel,
-                line=exc.lineno or 1,
-                rule="SYNTAX_ERROR",
-                symbol="syntax",
-                message=f"语法错误: {exc.msg}",
-                fix_hint="修复 Python 语法错误后重试。",
-            )
-        )
-        return violations
-
-    is_core = rel.startswith("src/core/")
-    is_webui = rel.startswith("src/webui/")
-
-    for node in ast.walk(tree):
-        if is_core and isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name.startswith(("src.webui", "webui", "cli")):
-                    violations.append(
-                        Violation(
-                            file=rel,
-                            line=node.lineno,
-                            rule="CORE_NO_WEBUI_IMPORT",
-                            symbol=alias.name,
-                            message=f"src/core/ 严禁反向导入表现层模块 '{alias.name}'",
-                            fix_hint="将共享数据结构下沉至 src/core/models.py，保持单向依赖。",
-                        )
-                    )
-        if is_core and isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            if mod.startswith(("src.webui", "webui", "cli")):
-                violations.append(
-                    Violation(
-                        file=rel,
-                        line=node.lineno,
-                        rule="CORE_NO_WEBUI_IMPORT",
-                        symbol=mod,
-                        message=f"src/core/ 严禁反向导入表现层模块 '{mod}'",
-                        fix_hint="移除对 webui/cli 的依赖，通过参数或接口注入。",
-                    )
-                )
-        if isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in ("eval", "exec"):
-                violations.append(
-                    Violation(
-                        file=rel,
-                        line=node.lineno,
-                        rule="BAN_EVAL_EXEC",
-                        symbol=node.func.id,
-                        message=f"禁止调用危险函数 {node.func.id}()",
-                        fix_hint="使用安全解析（如 json.loads / ast.literal_eval）或显式分支。",
-                    )
-                )
-            for kw in node.keywords:
-                if (
-                    kw.arg == "shell"
-                    and isinstance(kw.value, ast.Constant)
-                    and kw.value.value is True
-                ):
-                    violations.append(
-                        Violation(
-                            file=rel,
-                            line=node.lineno,
-                            rule="BAN_SHELL_TRUE",
-                            symbol="shell=True",
-                            message="禁止 subprocess 使用 shell=True（存在命令注入风险）",
-                            fix_hint="改为传入 argv 列表，如 subprocess.run(['cmd', arg]).",
-                        )
-                    )
-
-    for lineno, line in enumerate(lines, start=1):
-        stripped = line.strip()
-        if is_webui and not stripped.startswith("#") and RAW_SQL_RE.search(line):
-            violations.append(
-                Violation(
-                    file=rel,
-                    line=lineno,
-                    rule="WEBUI_NO_RAW_SQL",
-                    symbol=f"line:{lineno}",
-                    message="src/webui/ 严禁直接拼接或执行裸 SQL",
-                    fix_hint="改为调用 src.core.service.TaskService 提供的窄业务方法。",
-                )
-            )
-
-    for tok in _iter_comment_tokens(text):
-        comment = tok.string
-        if DIRECTIVE_RE.search(comment) and not TICKET_RE.search(comment):
-            lineno = tok.start[0]
-            violations.append(
-                Violation(
-                    file=rel,
-                    line=lineno,
-                    rule="BAN_UNTICKETED_IGNORE",
-                    symbol=f"line:{lineno}",
-                    message="禁止无工单号的 noqa / type: ignore 绕过检查",
-                    fix_hint="修复根因，或在确实无法避免时附加工单号如 '# ticket:123'。",
-                )
-            )
-
-    violations.extend(_check_silent_errors(rel, tree))
-    return violations
-
-
-def _docstring_node_ids(tree: ast.Module) -> set[int]:
-    ids: set[int] = set()
-
-    def mark(body: list[ast.stmt]) -> None:
-        if (
-            body
-            and isinstance(body[0], ast.Expr)
-            and isinstance(body[0].value, ast.Constant)
-            and isinstance(body[0].value.value, str)
-        ):
-            ids.add(id(body[0]))
-
-    mark(tree.body)
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            mark(node.body)
-    return ids
-
-
-def _check_string_statements(
-    rel: str, text: str, added_set: set[int]
-) -> list[Violation]:
-    violations: list[Violation] = []
-    try:
-        tree = ast.parse(text, filename=rel)
-    except SyntaxError:
-        return violations
-    doc_ids = _docstring_node_ids(tree)
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Expr):
+        return out + [_mk(rel, exc.lineno or 1, "SYN", "syntax", msg=exc.msg)]
+    ic, iw = rel.startswith("src/core/"), rel.startswith("src/webui/")
+    for n in ast.walk(tree):
+        if ic and isinstance(n, (ast.Import, ast.ImportFrom)):
+            ms = [a.name for a in n.names] if isinstance(n, ast.Import) else [n.module or ""]
+            out += [_mk(rel, n.lineno, "C_IMP", m) for m in ms
+                    if m.startswith(("src.webui", "webui", "cli"))]
+        elif isinstance(n, ast.Call):
+            if isinstance(n.func, ast.Name) and n.func.id in ("eval", "exec"):
+                out.append(_mk(rel, n.lineno, "EVAL", n.func.id))
+            out += [_mk(rel, n.lineno, "SH", "shell=True")] if any(
+                k.arg == "shell" and isinstance(k.value, ast.Constant)
+                and k.value.value is True for k in n.keywords) else []
+    return out + [_mk(rel, ln, "SQL", f"line:{ln}") for ln, s in enumerate(lines, 1)
+                  if iw and s.strip()[:1] != "#" and SQL_RE.search(s)] + _check_silent_errors(
+        rel, tree) + [_mk(rel, t.start[0], "IGN", f"line:{t.start[0]}") for t in _comments(text)
+                      if DIR_RE.search(t.string) and not TKT_RE.search(t.string)]
+def check_diff_comments(base_ref: str) -> list[Violation]:
+    out: list[Violation] = []
+    for rel, added in _added(base_ref).items():
+        if not rel.endswith(".py") or not rel.startswith(("src/", "tests/")) or not (
+                fp := ROOT / rel).is_file():
             continue
-        value_node = node.value
-        if not isinstance(value_node, ast.Constant) or not isinstance(value_node.value, str):
-            continue
-        start = node.lineno
-        end = node.end_lineno or start
-        span = set(range(start, end + 1))
-        if not (span & added_set):
-            continue
-        if id(node) in doc_ids:
-            line_count = end - start + 1
-            if (
-                line_count > MAX_DOCSTRING_LINES
-                or len(value_node.value) > MAX_DOCSTRING_CHARS
-            ):
-                violations.append(
-                    Violation(
-                        file=rel,
-                        line=start,
-                        rule="DOCSTRING_TOO_LONG",
-                        symbol=f"docstring:{start}",
-                        message=(
-                            f"新增 docstring 共 {line_count} 行 / {len(value_node.value)} 字符，"
-                            "超过 2 行或 120 字符红线"
-                        ),
-                        fix_hint="删除废话说明，只保留一句话 docstring（不超过 2 行、120 字符）。",
-                    )
-                )
-        else:
-            violations.append(
-                Violation(
-                    file=rel,
-                    line=start,
-                    rule="BAN_FLOATING_STRING_COMMENT",
-                    symbol=f"string:{start}",
-                    message="禁止新增悬浮三引号/独立字符串说明（非 docstring）",
-                    fix_hint="删除该独立字符串；必要背景改为单行 '# WHY: ...' 注释。",
-                )
-            )
-    return violations
-
-
-def _why_run_map(tokens: list[tokenize.TokenInfo]) -> dict[int, tuple[int, int]]:
-    rows = sorted({tok.start[0] for tok in tokens if WHY_RE.match(tok.string.strip())})
-    result: dict[int, tuple[int, int]] = {}
-    idx = 0
-    while idx < len(rows):
-        start = rows[idx]
-        end = start
-        while idx + 1 < len(rows) and rows[idx + 1] == end + 1:
-            idx += 1
-            end = rows[idx]
-        for row in range(start, end + 1):
-            result[row] = (start, end)
-        idx += 1
-    return result
-
-
-def check_diff_comments(base_ref: str = "HEAD") -> list[Violation]:
-    violations: list[Violation] = []
-    added_map = _git_added_lines_by_file(base_ref)
-    for rel, added_lines in added_map.items():
-        if not rel.endswith(".py") or not rel.startswith(("src/", "tests/")):
-            continue
-        path = ROOT / rel
-        if not path.is_file():
-            continue
-        added_set = {lineno for lineno, _ in added_lines}
-        text = path.read_text(encoding="utf-8", errors="replace")
-        comments = _iter_comment_tokens(text)
-        why_runs = _why_run_map(comments)
-        reported_why: set[int] = set()
-
-        for tok in comments:
-            lineno = tok.start[0]
-            if lineno not in added_set:
+        aset, text = {ln for ln, _ in added}, fp.read_text("utf-8", "replace")
+        toks, runs, seen_w = _comments(text), {}, set()
+        for r in sorted({t.start[0] for t in toks if WHY_RE.match(t.string.strip())}):
+            runs.setdefault(r, runs.get(r - 1, [r, r]))[1] = r
+        for t in toks:
+            ln, c = t.start[0], t.string.strip()
+            if ln not in aset or (ln == 1 and c.startswith("#!")) or (ln <= 2 and ENC_RE.match(c)):
                 continue
-            comment = tok.string.strip()
-            if _is_header_comment(comment, lineno):
-                continue
-            if WHY_RE.match(comment):
-                run_start, run_end = why_runs.get(lineno, (lineno, lineno))
-                if run_end - run_start + 1 > MAX_CONSECUTIVE_WHY and run_start not in reported_why:
-                    reported_why.add(run_start)
-                    violations.append(
-                        Violation(
-                            file=rel,
-                            line=lineno,
-                            rule="BAN_NEW_COMMENT",
-                            symbol=f"why-block:{run_start}",
-                            message="连续 '# WHY:' 注释不得超过 2 行",
-                            fix_hint="压缩为不超过 2 行的 '# WHY: ...'，其余删除。",
-                        )
-                    )
-                continue
-            if DIRECTIVE_RE.search(comment):
-                if TICKET_RE.search(comment):
-                    continue
-                violations.append(
-                    Violation(
-                        file=rel,
-                        line=lineno,
-                        rule="BAN_UNTICKETED_IGNORE",
-                        symbol=f"line:{lineno}",
-                        message="禁止无工单号的 noqa / type: ignore 绕过检查",
-                        fix_hint="修复根因，或在确实无法避免时附加工单号如 '# ticket:123'。",
-                    )
-                )
-                continue
-            violations.append(
-                Violation(
-                    file=rel,
-                    line=lineno,
-                    rule="BAN_NEW_COMMENT",
-                    symbol=f"comment:{lineno}",
-                    message="禁止新增普通 '#' 注释（仅放行 shebang/编码声明、单行 WHY、工单指令）",
-                    fix_hint="删除注释；必要原因改为 '# WHY: ...' 或带工单号 noqa/type: ignore。",
-                )
-            )
-
-        violations.extend(_check_string_statements(rel, text, added_set))
-    return violations
-
-
+            if WHY_RE.match(c):
+                rs, re_ = runs[ln]
+                out += ([_mk(rel, ln, "CHAT", f"chat:{ln}")] if CHAT_RE.search(c) else []) + (
+                    [_mk(rel, ln, "WHY", f"why-block:{rs}", rs=rs, re=re_)]
+                    if re_ - rs + 1 > MAX_WHY and rs not in seen_w and not seen_w.add(rs) else [])
+            elif DIR_RE.search(c):
+                out += [] if TKT_RE.search(c) else [_mk(rel, ln, "IGN", f"line:{ln}")]
+            else:
+                k, p = ("CHAT", "chat") if CHAT_RE.search(c) else ("CMT", "comment")
+                out.append(_mk(rel, ln, k, f"{p}:{ln}"))
+        try:
+            tree = ast.parse(text, filename=rel)
+        except SyntaxError:
+            continue
+        dids = {id(b[0]) for b in ([tree.body] + [n.body for n in ast.walk(tree) if isinstance(
+            n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))]) if b}
+        for n in (x for x in ast.walk(tree) if isinstance(x, ast.Expr)
+                  and isinstance(x.value, ast.Constant) and isinstance(x.value.value, str)):
+            if set(range(st := n.lineno, (en := n.end_lineno or st) + 1)) & aset:
+                nl, nc = en - st + 1, len(n.value.value)
+                out += ([_mk(rel, st, "DOC", f"docstring:{st}", nl=nl, nc=nc)]
+                        if nl > MAX_DOC_L or nc > MAX_DOC_C else []) if id(n) in dids else [
+                            _mk(rel, st, "FSTR", f"string:{st}")]
+    return out
 def load_baseline() -> dict[str, dict[str, str]]:
-    if not BASELINE_FILE.exists():
-        return {}
-    raw = json.loads(BASELINE_FILE.read_text(encoding="utf-8"))
-    return {item["fingerprint"]: item for item in raw}
-
-
+    items = _json_list(BASELINE_FILE.read_text("utf-8") if BASELINE_FILE.exists() else "")
+    return {i["fingerprint"]: i for i in items if isinstance(i, dict) and i.get("fingerprint")}
 def main() -> int:
-    parser = argparse.ArgumentParser(description="L1/L2 AST Architecture & Comment Ratchet Linter")
-    parser.add_argument("--prune-baseline", action="store_true", help="清理已修复的存量基线条目")
-    parser.add_argument("--base", default=None, help="对比基准 ref（默认自动解析 PR base）")
-    args = parser.parse_args()
-
-    base_ref = _resolve_base_ref(args.base)
-    if base_ref is None:
-        print(f"[arch_lint] FAIL: 无法解析基准 ref: {args.base}")
-        return 1
-
-    violations: list[Violation] = []
-    violations.extend(check_docs_sync())
-
-    for folder in ("src", "tests"):
-        base = ROOT / folder
-        if base.exists():
-            for py_file in sorted(base.rglob("*.py")):
-                violations.extend(check_python_file(py_file))
-
-    violations.extend(check_diff_comments(base_ref))
-    violations.extend(check_baseline_tamper(base_ref))
-
-    baseline = load_baseline()
-    changed_files = _git_changed_files(base_ref)
-
+    ap = argparse.ArgumentParser(description="L1/L2 AST Architecture & Comment Ratchet Linter")
+    for fl, kw in (("--prune-baseline", {"action": "store_true"}), ("--base", {})):
+        ap.add_argument(fl, **kw)
+    args = ap.parse_args()
+    if (br := _resolve_base(args.base)) is None:
+        return print(f"[arch_lint] FAIL: 无法解析基准 ref: {args.base}") or 1
+    found = check_docs_sync() + check_diff_comments(br) + check_baseline_tamper(br) + [
+        v for fd in ("src", "tests") if (ROOT / fd).exists()
+        for pf in sorted((ROOT / fd).rglob("*.py")) for v in check_python_file(pf)]
+    bl, ch = load_baseline(), _changed(br)
     if args.prune_baseline:
-        active_fps = {v.fingerprint() for v in violations}
-        kept = [entry for fp, entry in sorted(baseline.items()) if fp in active_fps]
-        BASELINE_FILE.write_text(
-            json.dumps(kept, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
-        print(f"[arch_lint] 已裁剪基线：剩余 {len(kept)} 条。")
-        return 0
-
-    unique: list[Violation] = []
-    seen: set[tuple[str, int, str]] = set()
-    for v in violations:
-        key = (v.file, v.line, v.rule)
-        if key not in seen:
-            seen.add(key)
-            unique.append(v)
-    violations = unique
-
-    blocking: list[Violation] = []
-    for v in violations:
-        in_baseline = v.fingerprint() in baseline
-        if not in_baseline or v.file in changed_files:
-            blocking.append(v)
-
-    if blocking:
-        print(f"[arch_lint] FAIL: 发现 {len(blocking)} 项架构/注释违规：")
-        for v in blocking:
-            print(f"  - {v.file}:{v.line} [{v.rule}] {v.message}")
-            print(f"    整改指引: {v.fix_hint}")
-        return 1
-
-    print(f"[arch_lint] PASS (扫描通过，存量基线 {len(baseline)} 条)")
-    return 0
-
-
+        kept = [e for fp, e in sorted(bl.items()) if fp in {v.fingerprint() for v in found}]
+        BASELINE_FILE.write_text(json.dumps(kept, indent=2, ensure_ascii=False) + "\n", "utf-8")
+        return print(f"[arch_lint] 已裁剪基线：剩余 {len(kept)} 条。") or 0
+    blk = [v for v in {(x.file, x.line, x.rule): x for x in found}.values()
+           if v.fingerprint() not in bl or v.file in ch]
+    fmt = "  - {0.file}:{0.line} [{0.rule}] {0.message}\n    整改指引: {0.fix_hint}"
+    return (print(f"[arch_lint] FAIL: 发现 {len(blk)} 项架构/注释违规：\n"
+                  + "\n".join(fmt.format(v) for v in blk)) or 1) if blk else (
+        print(f"[arch_lint] PASS (扫描通过，存量基线 {len(bl)} 条)") or 0)
 if __name__ == "__main__":
     sys.exit(main())

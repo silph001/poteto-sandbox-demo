@@ -35,15 +35,15 @@ jobs:
           code=$?
           set -e
           echo "code=$code" >> "$GITHUB_OUTPUT"
-          if [ "$code" -ne 0 ] && [ "$code" -ne 2 ]; then exit "$code"; fi
+          if [ "$code" -ne 0 ] && [ "$code" -ne 2 ] && [ "$code" -ne 3 ]; then exit "$code"; fi
       - name: Assert Guard Exit Code Is Valid (Fail-Closed)
-        if: steps.owd.outputs.code != '0' && steps.owd.outputs.code != '2'
+        if: steps.owd.outputs.code != '0' && steps.owd.outputs.code != '2' && steps.owd.outputs.code != '3'
         env:
           OWD_CODE: ${{ steps.owd.outputs.code }}
         run: |
           echo "Unexpected one_way_door_guard exit code: $OWD_CODE"
           exit 1
-      - name: Enforce Human Approval for One-Way-Door on Ready PR
+      - name: Enforce Human Approval for Tier-1 Irreversible One-Way-Door on Ready PR
         if: steps.owd.outputs.code == '2' && !github.event.pull_request.draft
         uses: actions/github-script@v7
         env:
@@ -69,5 +69,58 @@ jobs:
               v => v.state === 'APPROVED' && v.commit_id === headSha
             );
             if (!approvedCurrentHead) {
-              core.setFailed('PR touched one-way-door files, weakened invariants, or exceeded diff limit. Requires active APPROVED review from @silph001 on current HEAD.');
+              core.setFailed('PR touched Tier-1 irreversible one-way-door files, weakened invariants, or exceeded diff limit. Requires active APPROVED review from @silph001 on current HEAD.');
             }
+      - name: Read Tier-2 Report for is_clean_revert Fast-Pass
+        id: tier2
+        if: steps.owd.outputs.code == '3' && !github.event.pull_request.draft
+        run: |
+          python3 -c 'import json; r = json.load(open("artifacts/owd.json", encoding="utf-8")); print("tier=" + str(r.get("tier", ""))); print("is_clean_revert=" + ("true" if r.get("is_clean_revert") is True else "false"))' >> "$GITHUB_OUTPUT"
+      - name: Assert OWD_ATTEST_HMAC_KEY Secret Is Configured (Fail-Closed)
+        if: steps.owd.outputs.code == '3' && !github.event.pull_request.draft && steps.tier2.outputs.is_clean_revert != 'true'
+        env:
+          OWD_ATTEST_HMAC_KEY: ${{ secrets.OWD_ATTEST_HMAC_KEY }}
+        run: |
+          if [ -z "${OWD_ATTEST_HMAC_KEY:-}" ]; then
+            echo "缺少 OWD_ATTEST_HMAC_KEY secret，无法验证 Tier-2 AI 评审签章，fail-closed。" >&2
+            exit 1
+          fi
+      - name: Fetch Latest PR Reviews with OWD_AI_ATTESTATION_V1 Anchor on HEAD_SHA
+        if: steps.owd.outputs.code == '3' && !github.event.pull_request.draft && steps.tier2.outputs.is_clean_revert != 'true'
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        with:
+          script: |
+            const fs = require('fs');
+            const prNumber = Number(process.env.PR_NUMBER);
+            const headSha = process.env.HEAD_SHA;
+            const anchor = '<!-- OWD_AI_ATTESTATION_V1';
+            const reviews = await github.paginate(github.rest.pulls.listReviews, {
+              ...context.repo,
+              pull_number: prNumber,
+            });
+            const candidates = reviews
+              .filter(r => r.commit_id === headSha && typeof r.body === 'string' && r.body.includes(anchor))
+              .sort((a, b) => new Date(a.submitted_at || 0) - new Date(b.submitted_at || 0) || (a.id - b.id));
+            fs.mkdirSync('artifacts', { recursive: true });
+            fs.writeFileSync('artifacts/owd_reviews.json', JSON.stringify(candidates), 'utf8');
+      - name: Verify Tier-2 HMAC-SHA256 Attestation (signature, repo, pr_number, head_sha, verdict=GO, reviewer_vendor!=coder_vendor, expires_at TTL)
+        if: steps.owd.outputs.code == '3' && !github.event.pull_request.draft && steps.tier2.outputs.is_clean_revert != 'true'
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          OWD_ATTEST_HMAC_KEY: ${{ secrets.OWD_ATTEST_HMAC_KEY }}
+          REPO_FULL: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ -z "${OWD_ATTEST_HMAC_KEY:-}" ]; then
+            echo "缺少 OWD_ATTEST_HMAC_KEY secret，无法验证 Tier-2 AI 评审签章，fail-closed。" >&2
+            exit 1
+          fi
+          git -c core.hooksPath=/dev/null -c core.fsmonitor=false show "origin/${BASE_REF}:scripts/one_way_door_guard.py" \
+            | python3 - --verify-attestation artifacts/owd_reviews.json \
+              --repo "$REPO_FULL" \
+              --pr-number "$PR_NUMBER" \
+              --head-sha "$HEAD_SHA"

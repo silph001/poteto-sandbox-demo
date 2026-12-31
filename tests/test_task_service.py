@@ -78,3 +78,21 @@ def test_delete_task_success_and_missing(tmp_path: Path) -> None:
     assert svc.delete_task(task.id) is True
     assert svc.list_tasks()["total"] == 0
     assert svc.delete_task(task.id) is False
+
+
+def test_empty_db_and_toggle_round_trip(tmp_path: Path) -> None:
+    svc = TaskService(tmp_path / "tasks.db")
+    empty = svc.list_tasks()
+    assert empty["total"] == 0
+    assert empty["items"] == []
+
+    task = svc.create_task("往返切换任务")
+    assert task.status == "todo"
+
+    first_toggle = svc.toggle_task(task.id)
+    assert first_toggle.status == "done"
+    assert svc.list_tasks(status="done")["total"] == 1
+
+    second_toggle = svc.toggle_task(task.id)
+    assert second_toggle.status == "todo"
+    assert svc.list_tasks(status="todo")["total"] == 1

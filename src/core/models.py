@@ -14,6 +14,9 @@ class Task:
     def is_completed(self) -> bool:
         return self.status == "done"
 
+    def is_pending(self) -> bool:
+        return self.status == "todo"
+
     def to_dict(self) -> dict[str, object]:
         return {
             "id": self.id,

@@ -4,6 +4,7 @@ import json
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -13,9 +14,14 @@ from scripts import verify_cli
 
 
 def _run_check_route(
-    capsys: pytest.CaptureFixture[str], route: str = "/healthz"
+    capsys: pytest.CaptureFixture[str],
+    route: str = "/healthz",
+    out_dir: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    code = verify_cli.cmd_check_route(SimpleNamespace(route=route, json=True))
+    ns = SimpleNamespace(route=route, json=True)
+    if out_dir is not None:
+        ns.out = str(out_dir)
+    code = verify_cli.cmd_check_route(ns)
     captured = capsys.readouterr()
     return code, json.loads(captured.out)
 
@@ -37,8 +43,9 @@ def test_check_route_json_healthz(
 
 def test_check_route_json_root_records_redirect_chain(
     capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
 ) -> None:
-    code, report = _run_check_route(capsys, "/")
+    code, report = _run_check_route(capsys, "/", out_dir=tmp_path)
     assert code == 0
     assert report["passed"] is True
     evidence = report["evidence"]

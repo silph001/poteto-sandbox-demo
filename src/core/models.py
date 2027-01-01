@@ -11,6 +11,9 @@ class Task:
     title: str
     status: str
 
+    def is_completed(self) -> bool:
+        return self.status == "done"
+
     def to_dict(self) -> dict[str, object]:
         return {
             "id": self.id,

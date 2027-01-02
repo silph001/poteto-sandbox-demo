@@ -96,7 +96,7 @@ def test_issue46_all_high_risk_rules_emit_actionable_guidance(tmp_path: Path) ->
         "        pass\n"
     )
     (repo / "src" / "app.py").write_text(app, encoding="utf-8")
-    (repo / "src" / "big.py").write_text(_lines(401), encoding="utf-8")
+    (repo / "src" / "big.py").write_text(_lines(651), encoding="utf-8")
 
     proc = _run_lint(repo, "--base", "main")
 
@@ -105,7 +105,7 @@ def test_issue46_all_high_risk_rules_emit_actionable_guidance(tmp_path: Path) ->
     _assert_guidance_block(
         proc.stdout, "src/app.py", 6, "BAN_SILENT_EXCEPT", ("raise", "logger")
     )
-    _assert_guidance_block(proc.stdout, "src/big.py", 401, "FILE_TOO_LARGE", ("拆分", "400"))
+    _assert_guidance_block(proc.stdout, "src/big.py", 651, "FILE_TOO_LARGE", ("拆分", "650"))
 
 
 def test_issue46_legacy_baseline_entries_do_not_false_positive(tmp_path: Path) -> None:
@@ -120,7 +120,7 @@ def test_issue46_legacy_baseline_entries_do_not_false_positive(tmp_path: Path) -
         "value = 1  # noqa: E501\n"
     )
     (repo / "src" / "legacy.py").write_text(legacy, encoding="utf-8")
-    (repo / "src" / "legacy_big.py").write_text(_lines(420), encoding="utf-8")
+    (repo / "src" / "legacy_big.py").write_text(_lines(660), encoding="utf-8")
     baseline = [
         {
             "file": "src/legacy.py",

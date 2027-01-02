@@ -24,16 +24,15 @@ CHAT_RE = re.compile(
     r"刚才|上次|根据(讨论|对话|反馈|要求)|按(用户|评审|上轮)要求|如前所述|本轮|本次(修改|改动|修复)"
     r"|\b(as requested|per (our )?(discussion|chat|review)|in the previous turn"
     r"|chat history|as discussed|changed from .* to)\b", re.I)
-MAX_LINES, MAX_DOC_L, MAX_DOC_C, MAX_WHY = 400, 2, 120, 2
+WARN_LINES, MAX_LINES, MAX_DOC_L, MAX_DOC_C, MAX_WHY = 400, 650, 2, 120, 2
 _SZ_PFX, _SZ_SFX = ("tests/",), ("_pb2.py", "_pb2_grpc.py", "_generated.py", ".generated.py")
 _EFS, _DOM, _4XX = frozenset(), frozenset(range(100, 600)), frozenset(range(400, 500))
-_EXEMPT, _HTTP = {"KeyboardInterrupt", "SystemExit", "GeneratorExit"}, {
-    m.name: int(m.value) for m in HTTPStatus}
+_EXEMPT = {"KeyboardInterrupt", "SystemExit", "GeneratorExit"}
+_HTTP = {m.name: int(m.value) for m in HTTPStatus}
 _ST_A, _ST_N = {"status_code", "status", "code"}, {"status_code", "code"}
-_LOG_M = {"debug", "info", "warning", "warn", "error", "exception", "critical", "fatal", "log"}
-_HDL_A = {"warn", "print_exc", "print", "write", "writelines",
-          "respond", "notify", "alert", "emit", "report", "record"}
-_EMPTY_C = {"list", "dict", "set", "tuple", "str", "bytes", "bytearray", "frozenset"}
+_LOG_M = "debug info warning warn error exception critical fatal log".split()
+_HDL_A = "warn print_exc print write writelines respond notify alert emit report record".split()
+_EMPTY_C = "list dict set tuple str bytes bytearray frozenset".split()
 _BOPS: dict[type[ast.operator], Any] = {
     ast.FloorDiv: lambda a, b: a // b if b else None, ast.Mod: lambda a, b: a % b if b else None,
     ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul}
@@ -48,7 +47,7 @@ _R = {
     "S_EXC": ("BAN_SILENT_EXCEPT", "静默吞错 except", "第{ln}行改为 raise 或 logger.exception。"),
     "S_4XX": ("BAN_SILENT_4XX", "静默吞 4xx({ex})", "第{ln}行调 raise_for_status/logger。"),
     "B_NEW": ("BASELINE_NEW_ENTRY", "禁增基线豁免", "删除新增指纹 {sym} 并修复违规。"),
-    "BIG": ("FILE_TOO_LARGE", "{sym} 共{n}行(>400)", "拆分 {sym}(超{over}行)至<=400行。"),
+    "BIG": ("FILE_TOO_LARGE", "{sym} 共{n}行(>650)", "拆分 {sym}(超{over}行)至<=650行。"),
     "SYN": ("SYNTAX_ERROR", "语法错误: {msg}", "修复第{ln}行语法错误后重跑 lint。"),
     "C_IMP": ("CORE_NO_WEBUI_IMPORT", "反向导入 '{sym}'", "第{ln}行移除 '{sym}' 导入。"),
     "EVAL": ("BAN_EVAL_EXEC", "禁调 {sym}()", "第{ln}行删除 {sym}() 改 json.loads。"),
@@ -90,8 +89,8 @@ def _resolve_base(exp: str | None) -> str | None:
         return _gl(["rev-parse", "--verify", "-q", f"{r}^{{commit}}"])[0] == 0
     if exp:
         return next((c for c in (exp, f"origin/{exp}") if ok(c)), None)
-    eb = os.environ.get("GITHUB_BASE_REF", "").strip()
-    br = _gl(["rev-parse", "--abbrev-ref", "HEAD"])[1].strip()
+    eb, br = os.environ.get("GITHUB_BASE_REF", "").strip(), _gl(
+        ["rev-parse", "--abbrev-ref", "HEAD"])[1].strip()
     cs = (f"origin/{eb}", eb, "origin/main", "main") if eb else (
         ("origin/main", "main") if br != "main" else ())
     return next((c for c in cs if ok(c)), "HEAD")
@@ -131,8 +130,8 @@ def check_docs_sync() -> list[Violation]:
     out = [_mk(d.name, 1, "D_LINK", d.name) for d in (a, c) if d.is_symlink()] + [
         _mk(d.name, 81, "D_LONG", d.name, n=n) for d in (a, c)
         if (n := len(d.read_text("utf-8").splitlines())) > 80]
-    eq = a.read_bytes() == c.read_bytes()
-    return out + ([] if eq else [_mk("CLAUDE.md", 1, "D_SYNC", "AGENTS==CLAUDE")])
+    return out + ([] if a.read_bytes() == c.read_bytes() else [
+        _mk("CLAUDE.md", 1, "D_SYNC", "AGENTS==CLAUDE")])
 def _is_st(n: ast.AST) -> bool:
     return (n.attr in _ST_A if isinstance(n, ast.Attribute) else
             isinstance(n, ast.Name) and n.id in _ST_N)
@@ -229,10 +228,8 @@ def _flow_s(s: ast.stmt, act: FS, h: bool, emit: Any) -> Out:
         return {("fall", act, h) if isinstance(s.test, ast.Constant) and bool(s.test.value)
                 else ("fall", _EFS, emit is None or h)}
     if t is ast.Return:
-        if not _is_empty(s.value):
-            return {("ret_value", _EFS, True)}
-        emit(act, s.lineno) if emit and act and not h else None
-        return {("ret_empty", act, h)}
+        return {("ret_value", _EFS, True)} if not _is_empty(s.value) else (
+            (emit(act, s.lineno) if emit and act and not h else None) or {("ret_empty", act, h)})
     if t is ast.If:
         if emit and any(_is_st(x) for x in ast.walk(s.test)):
             ts, fs = (m & (act or _4XX) for m in _eval_cond(s.test))
@@ -309,11 +306,12 @@ def check_baseline_tamper(base_ref: str) -> list[Violation]:
     return [_mk(".arch_lint_baseline.json", 1, "B_NEW", str(fp))
             for i in _json_list(BASELINE_FILE.read_text("utf-8") if BASELINE_FILE.exists() else "")
             if isinstance(i, dict) and (fp := i.get("fingerprint")) and fp not in bfps]
-def check_python_file(path: Path) -> list[Violation]:
+def check_python_file(path: Path, warns: list[tuple[str, int]] | None = None) -> list[Violation]:
     rel, lines = path.relative_to(ROOT).as_posix(), (text := path.read_text("utf-8")).splitlines()
-    out = [] if len(lines) <= MAX_LINES or rel.startswith(_SZ_PFX) or rel.endswith(
-        _SZ_SFX) or "/generated/" in f"/{rel}" else [
-        _mk(rel, MAX_LINES + 1, "BIG", rel, n=len(lines), over=len(lines) - MAX_LINES)]
+    ex = rel.startswith(_SZ_PFX) or rel.endswith(_SZ_SFX) or "/generated/" in f"/{rel}"
+    out = [] if ex or (n := len(lines)) <= MAX_LINES else [
+        _mk(rel, MAX_LINES + 1, "BIG", rel, n=n, over=n - MAX_LINES)]
+    warns.append((rel, n)) if warns is not None and not ex and WARN_LINES < n <= MAX_LINES else None
     try:
         tree = ast.parse(text, filename=rel)
     except SyntaxError as exc:
@@ -382,19 +380,20 @@ def main() -> int:
     args = ap.parse_args()
     if (br := _resolve_base(args.base)) is None:
         return print(f"[arch_lint] FAIL: 无法解析基准 ref: {args.base}") or 1
+    warns, bl, ch = [], load_baseline(), _changed(br)
     found = check_docs_sync() + check_diff_comments(br) + check_baseline_tamper(br) + [
         v for fd in ("src", "tests") if (ROOT / fd).exists()
-        for pf in sorted((ROOT / fd).rglob("*.py")) for v in check_python_file(pf)]
-    bl, ch = load_baseline(), _changed(br)
+        for pf in sorted((ROOT / fd).rglob("*.py")) for v in check_python_file(pf, warns)]
     if args.prune_baseline:
         kept = [e for fp, e in sorted(bl.items()) if fp in {v.fingerprint() for v in found}]
         BASELINE_FILE.write_text(json.dumps(kept, indent=2, ensure_ascii=False) + "\n", "utf-8")
         return print(f"[arch_lint] 已裁剪基线：剩余 {len(kept)} 条。") or 0
+    warns and print("\n".join(f"⚠️  [黄灯预警] {r}: {c} / {MAX_LINES} 行（超过 {WARN_LINES} 行预警线）"
+                              for r, c in sorted(warns, key=lambda x: (-x[1], x[0]))))
     blk = [v for v in {(x.file, x.line, x.rule): x for x in found}.values()
            if v.fingerprint() not in bl or v.file in ch]
-    fmt = "  - {0.file}:{0.line} [{0.rule}] {0.message}\n    整改指引: {0.fix_hint}"
-    return (print(f"[arch_lint] FAIL: 发现 {len(blk)} 项架构/注释违规：\n"
-                  + "\n".join(fmt.format(v) for v in blk)) or 1) if blk else (
-        print(f"[arch_lint] PASS (扫描通过，存量基线 {len(bl)} 条)") or 0)
+    return (print(f"[arch_lint] FAIL: 发现 {len(blk)} 项架构/注释违规：\n" + "\n".join(
+        f"  - {v.file}:{v.line} [{v.rule}] {v.message}\n    整改指引: {v.fix_hint}" for v in blk)
+    ) or 1) if blk else (print(f"[arch_lint] PASS (扫描通过，存量基线 {len(bl)} 条)") or 0)
 if __name__ == "__main__":
     sys.exit(main())

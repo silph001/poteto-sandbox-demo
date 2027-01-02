@@ -388,7 +388,8 @@ def main() -> int:
         kept = [e for fp, e in sorted(bl.items()) if fp in {v.fingerprint() for v in found}]
         BASELINE_FILE.write_text(json.dumps(kept, indent=2, ensure_ascii=False) + "\n", "utf-8")
         return print(f"[arch_lint] 已裁剪基线：剩余 {len(kept)} 条。") or 0
-    warns and print("\n".join(f"⚠️  [黄灯预警] {r}: {c} / {MAX_LINES} 行（超过 {WARN_LINES} 行预警线）"
+    wf = "⚠️  [黄灯预警] {0}: {1} / {2} 行（超过 {3} 行预警线）"
+    warns and print("\n".join(wf.format(r, c, MAX_LINES, WARN_LINES)
                               for r, c in sorted(warns, key=lambda x: (-x[1], x[0]))))
     blk = [v for v in {(x.file, x.line, x.rule): x for x in found}.values()
            if v.fingerprint() not in bl or v.file in ch]

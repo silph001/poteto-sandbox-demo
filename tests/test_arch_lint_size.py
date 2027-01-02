@@ -73,27 +73,42 @@ def _fingerprint(rel: str, rule: str, symbol: str) -> str:
 
 def test_400_line_limit_blocks_and_allows(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path)
-    (repo / "src" / "big.py").write_text(_lines(401), encoding="utf-8")
-    blocked = _run_lint(repo, "--base", "main")
-    assert blocked.returncode != 0
-    assert "src/big.py:401 [FILE_TOO_LARGE]" in blocked.stdout
-    assert "整改指引:" in blocked.stdout
-    assert "src/big.py" in blocked.stdout
-    assert "1" in blocked.stdout
     (repo / "src" / "big.py").write_text(_lines(400), encoding="utf-8")
     allowed = _run_lint(repo, "--base", "main")
     assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+    assert "黄灯预警" not in allowed.stdout
+
+    (repo / "src" / "big.py").write_text(_lines(401), encoding="utf-8")
+    warn_low = _run_lint(repo, "--base", "main")
+    assert warn_low.returncode == 0, warn_low.stdout + warn_low.stderr
+    assert "黄灯预警" in warn_low.stdout
+    assert "src/big.py: 401 / 650" in warn_low.stdout
+
+    (repo / "src" / "big.py").write_text(_lines(650), encoding="utf-8")
+    warn_high = _run_lint(repo, "--base", "main")
+    assert warn_high.returncode == 0, warn_high.stdout + warn_high.stderr
+    assert "黄灯预警" in warn_high.stdout
+    assert "src/big.py: 650 / 650" in warn_high.stdout
+
+    (repo / "src" / "big.py").write_text(_lines(651), encoding="utf-8")
+    blocked = _run_lint(repo, "--base", "main")
+    assert blocked.returncode != 0
+    assert "src/big.py:651 [FILE_TOO_LARGE]" in blocked.stdout
+    assert "整改指引:" in blocked.stdout
+    assert "src/big.py" in blocked.stdout
+    assert "1" in blocked.stdout
 
 
 def test_size_limit_exempts_tests_and_generated_files(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path)
-    (repo / "tests" / "test_huge.py").write_text(_lines(450), encoding="utf-8")
-    (repo / "src" / "schema_pb2.py").write_text(_lines(450), encoding="utf-8")
+    (repo / "tests" / "test_huge.py").write_text(_lines(700), encoding="utf-8")
+    (repo / "src" / "schema_pb2.py").write_text(_lines(700), encoding="utf-8")
     gen_dir = repo / "src" / "generated"
     gen_dir.mkdir()
-    (gen_dir / "client.py").write_text(_lines(450), encoding="utf-8")
+    (gen_dir / "client.py").write_text(_lines(700), encoding="utf-8")
     proc = _run_lint(repo, "--base", "main")
     assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "黄灯预警" not in proc.stdout
 
 
 def test_arch_lint_itself_within_400_lines() -> None:
@@ -109,13 +124,13 @@ def test_committed_growth_of_baseline_file_is_blocked(tmp_path: Path) -> None:
     (repo / ".arch_lint_baseline.json").write_text(
         json.dumps(baseline) + "\n", encoding="utf-8"
     )
-    (repo / rel).write_text(_lines(420), encoding="utf-8")
+    (repo / rel).write_text(_lines(660), encoding="utf-8")
     _git(repo, "checkout", "main")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "base with legacy baseline")
     _git(repo, "checkout", "feature/size-lint")
     _git(repo, "reset", "--hard", "main")
-    (repo / rel).write_text(_lines(600), encoding="utf-8")
+    (repo / rel).write_text(_lines(700), encoding="utf-8")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "grow legacy file")
     assert _git(repo, "status", "--porcelain").stdout == ""
@@ -132,7 +147,7 @@ def test_unmodified_baseline_file_stays_exempt(tmp_path: Path) -> None:
     (repo / ".arch_lint_baseline.json").write_text(
         json.dumps(baseline) + "\n", encoding="utf-8"
     )
-    (repo / rel).write_text(_lines(420), encoding="utf-8")
+    (repo / rel).write_text(_lines(660), encoding="utf-8")
     _git(repo, "checkout", "main")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "base with legacy baseline")
@@ -147,7 +162,7 @@ def test_new_baseline_entry_is_blocked(tmp_path: Path) -> None:
     rel = "src/legacy.py"
     fingerprint = _fingerprint(rel, "FILE_TOO_LARGE", rel)
     baseline = [{"file": rel, "rule": "FILE_TOO_LARGE", "symbol": rel, "fingerprint": fingerprint}]
-    (repo / rel).write_text(_lines(420), encoding="utf-8")
+    (repo / rel).write_text(_lines(660), encoding="utf-8")
     (repo / ".arch_lint_baseline.json").write_text(
         json.dumps(baseline) + "\n", encoding="utf-8"
     )
